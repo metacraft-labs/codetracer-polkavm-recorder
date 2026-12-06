@@ -14,7 +14,10 @@ mod utils;
 #[cfg(test)]
 mod tests;
 
-pub use crate::program_from_elf::{program_from_elf, Config, OptLevel, ProgramFromElfError, TargetInstructionSet};
+pub use crate::dwarf::{DebugFunction, DebugType, DebugVariable, LinkedDebugMetadata};
+pub use crate::program_from_elf::{
+    program_from_elf, program_from_elf_with_debug, Config, OptLevel, ProgramFromElfError, TargetInstructionSet,
+};
 pub use polkavm_common::assembler::assemble;
 pub use polkavm_common::program::{ProgramBlob, ProgramParseError, ProgramParts};
 

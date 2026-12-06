@@ -1919,11 +1919,50 @@ struct LineEntry {
     location: SourceCodeLocation,
 }
 
+#[derive(Debug, Clone)]
+pub enum DebugType {
+    UnsignedInt { name: String, size: u8 },
+    SignedInt { name: String, size: u8 },
+    Bool,
+    Pointer { name: String },
+    Struct { name: String, size: u32, fields: Vec<(String, u32, DebugType)> },
+    Array { name: String, element: Box<DebugType>, count: u32 },
+    Opaque { name: String, size: u32 },
+}
+
+#[derive(Debug, Clone)]
+pub struct DebugVariable {
+    pub name: String,
+    pub is_parameter: bool,
+    pub decl_line: u32,
+    pub ty: DebugType,
+    pub location_expr: Vec<u8>,
+    pub scope_ranges: Vec<(u32, u64, u64)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DebugFunction {
+    pub name: String,
+    pub decl_file: Option<String>,
+    pub decl_line: u32,
+    pub return_type: Option<DebugType>,
+    pub frame_base_expr: Vec<u8>,
+    pub ranges: Vec<(u32, u64, u64)>,
+    pub variables: Vec<DebugVariable>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LinkedDebugMetadata {
+    pub functions: Vec<DebugFunction>,
+    pub pc_to_source: Vec<(u32, u32, u64)>,
+}
+
 #[derive(Default)]
 pub(crate) struct DwarfInfo {
     // This is not the most efficient representation, but it's invariant
     // to any transformations that might be applied to the code.
     pub location_map: HashMap<SectionTarget, Arc<[Location]>>,
+    pub functions: Vec<DebugFunction>,
 }
 
 struct AttributeValue<R>
@@ -2437,6 +2476,7 @@ pub(crate) fn load_dwarf(
 
     units.sort_by_key(|unit| unit.offset);
 
+    let functions = extract_debug_functions(&dwarf, &units, &sections, relocations, section_map, is_64bit);
     let walker = DwarfWalker {
         sections,
         relocations,
@@ -2452,5 +2492,403 @@ pub(crate) fn load_dwarf(
     };
 
     let location_map = walker.run()?;
-    Ok(DwarfInfo { location_map })
+    Ok(DwarfInfo { location_map, functions })
+}
+
+#[derive(Clone)]
+enum RawDebugType {
+    UnsignedInt { name: String, size: u8 },
+    SignedInt { name: String, size: u8 },
+    Bool,
+    Pointer { name: String },
+    Struct { name: String, size: u32, fields: Vec<(String, u32, Option<usize>)> },
+    Array { name: String, element: Option<usize>, count: u32 },
+    Alias { target: Option<usize> },
+    Opaque { name: String, size: u32 },
+}
+
+fn resolve_raw_type(
+    types: &HashMap<usize, RawDebugType>,
+    key: usize,
+    depth: u32,
+) -> DebugType {
+    if depth > 12 {
+        return DebugType::Opaque { name: "?".to_string(), size: 0 };
+    }
+    match types.get(&key) {
+        Some(RawDebugType::UnsignedInt { name, size }) => DebugType::UnsignedInt { name: name.clone(), size: *size },
+        Some(RawDebugType::SignedInt { name, size }) => DebugType::SignedInt { name: name.clone(), size: *size },
+        Some(RawDebugType::Bool) => DebugType::Bool,
+        Some(RawDebugType::Pointer { name }) => DebugType::Pointer { name: name.clone() },
+        Some(RawDebugType::Alias { target: Some(t) }) => resolve_raw_type(types, *t, depth + 1),
+        Some(RawDebugType::Struct { name, size, fields }) => {
+            let resolved_fields = fields
+                .iter()
+                .map(|(fname, foff, fty)| {
+                    let ty = fty
+                        .map(|tk| resolve_raw_type(types, tk, depth + 1))
+                        .unwrap_or_else(|| DebugType::Opaque { name: "?".to_string(), size: 0 });
+                    (fname.clone(), *foff, ty)
+                })
+                .collect();
+            DebugType::Struct {
+                name: name.clone(),
+                size: *size,
+                fields: resolved_fields,
+            }
+        }
+        Some(RawDebugType::Array { name, element, count }) => {
+            let elem = element
+                .map(|ek| resolve_raw_type(types, ek, depth + 1))
+                .unwrap_or_else(|| DebugType::Opaque { name: "?".to_string(), size: 0 });
+            DebugType::Array {
+                name: name.clone(),
+                element: Box::new(elem),
+                count: *count,
+            }
+        }
+        Some(RawDebugType::Opaque { name, size }) => DebugType::Opaque { name: name.clone(), size: *size },
+        _ => DebugType::Opaque { name: "?".to_string(), size: 0 },
+    }
+}
+
+fn read_expr_bytes<R: gimli::Reader>(val: &gimli::AttributeValue<R>) -> Option<Vec<u8>> {
+    match val {
+        gimli::AttributeValue::Exprloc(expr) => expr.0.to_slice().ok().map(|s| s.to_vec()),
+        gimli::AttributeValue::Block(block) => block.to_slice().ok().map(|s| s.to_vec()),
+        _ => None,
+    }
+}
+
+fn read_type_ref<R: gimli::Reader>(val: &gimli::AttributeValue<R>) -> Option<usize> {
+    match val {
+        gimli::AttributeValue::UnitRef(off) => Some(off.0.into_u64() as usize),
+        _ => None,
+    }
+}
+
+fn collect_unit_types<R: gimli::Reader>(
+    dwarf: &gimli::Dwarf<R>,
+    unit: &gimli::Unit<R>,
+) -> HashMap<usize, RawDebugType> {
+    let mut map: HashMap<usize, RawDebugType> = HashMap::new();
+    let Ok(mut tree) = unit.entries_tree(None) else {
+        return map;
+    };
+    let Ok(root) = tree.root() else {
+        return map;
+    };
+
+    fn visit_types<R: gimli::Reader>(
+        dwarf: &gimli::Dwarf<R>,
+        unit: &gimli::Unit<R>,
+        node: gimli::EntriesTreeNode<R>,
+        map: &mut HashMap<usize, RawDebugType>,
+    ) {
+        let entry = node.entry();
+        let key = entry.offset().0.into_u64() as usize;
+        let tag = entry.tag();
+        let attr_str = |at: gimli::DwAt| -> Option<String> {
+            entry
+                .attr_value(at)
+                .ok()
+                .flatten()
+                .and_then(|v| dwarf.attr_string(unit, v).ok())
+                .and_then(|s| s.to_string_lossy().ok().map(|c| c.into_owned()))
+        };
+        let attr_u64 = |at: gimli::DwAt| -> Option<u64> {
+            entry.attr_value(at).ok().flatten().and_then(|v| v.udata_value())
+        };
+        let attr_type = || -> Option<usize> {
+            entry.attr_value(gimli::DW_AT_type).ok().flatten().and_then(|v| read_type_ref(&v))
+        };
+
+        match tag {
+            gimli::DW_TAG_base_type => {
+                let name = attr_str(gimli::DW_AT_name).unwrap_or_else(|| "int".to_string());
+                let size = attr_u64(gimli::DW_AT_byte_size).unwrap_or(4) as u8;
+                let enc = entry
+                    .attr_value(gimli::DW_AT_encoding)
+                    .ok()
+                    .flatten()
+                    .and_then(|v| match v {
+                        gimli::AttributeValue::Encoding(e) => Some(e),
+                        _ => None,
+                    });
+                let raw = match enc {
+                    Some(gimli::DW_ATE_boolean) => RawDebugType::Bool,
+                    Some(gimli::DW_ATE_signed) | Some(gimli::DW_ATE_signed_char) => RawDebugType::SignedInt { name, size },
+                    Some(gimli::DW_ATE_unsigned) | Some(gimli::DW_ATE_unsigned_char) => RawDebugType::UnsignedInt { name, size },
+                    _ => RawDebugType::Opaque { name, size: size as u32 },
+                };
+                map.insert(key, raw);
+            }
+            gimli::DW_TAG_pointer_type | gimli::DW_TAG_reference_type => {
+                let name = attr_str(gimli::DW_AT_name).unwrap_or_else(|| "*const".to_string());
+                map.insert(key, RawDebugType::Pointer { name });
+            }
+            gimli::DW_TAG_typedef | gimli::DW_TAG_const_type | gimli::DW_TAG_volatile_type | gimli::DW_TAG_restrict_type => {
+                map.insert(key, RawDebugType::Alias { target: attr_type() });
+            }
+            gimli::DW_TAG_structure_type => {
+                let name = attr_str(gimli::DW_AT_name).unwrap_or_else(|| "struct".to_string());
+                let size = attr_u64(gimli::DW_AT_byte_size).unwrap_or(0) as u32;
+                let mut fields = Vec::new();
+                let mut children = node.children();
+                while let Ok(Some(child)) = children.next() {
+                    let ce = child.entry();
+                    if ce.tag() == gimli::DW_TAG_member {
+                        let fname = ce
+                            .attr_value(gimli::DW_AT_name)
+                            .ok()
+                            .flatten()
+                            .and_then(|v| dwarf.attr_string(unit, v).ok())
+                            .and_then(|s| s.to_string_lossy().ok().map(|c| c.into_owned()))
+                            .unwrap_or_default();
+                        let foff = ce
+                            .attr_value(gimli::DW_AT_data_member_location)
+                            .ok()
+                            .flatten()
+                            .and_then(|v| v.udata_value())
+                            .unwrap_or(0) as u32;
+                        let fty = ce
+                            .attr_value(gimli::DW_AT_type)
+                            .ok()
+                            .flatten()
+                            .and_then(|v| read_type_ref(&v));
+                        fields.push((fname, foff, fty));
+                    } else {
+                        visit_types(dwarf, unit, child, map);
+                    }
+                }
+                map.insert(key, RawDebugType::Struct { name, size, fields });
+                return;
+            }
+            gimli::DW_TAG_array_type => {
+                let name = attr_str(gimli::DW_AT_name).unwrap_or_else(|| "array".to_string());
+                let element = attr_type();
+                let mut count = 0u32;
+                let mut children = node.children();
+                while let Ok(Some(child)) = children.next() {
+                    let ce = child.entry();
+                    if ce.tag() == gimli::DW_TAG_subrange_type {
+                        if let Some(c) = ce.attr_value(gimli::DW_AT_count).ok().flatten().and_then(|v| v.udata_value()) {
+                            count = c as u32;
+                        } else if let Some(ub) = ce.attr_value(gimli::DW_AT_upper_bound).ok().flatten().and_then(|v| v.udata_value()) {
+                            count = (ub + 1) as u32;
+                        }
+                    } else {
+                        visit_types(dwarf, unit, child, map);
+                    }
+                }
+                map.insert(key, RawDebugType::Array { name, element, count });
+                return;
+            }
+            _ => {}
+        }
+
+        let mut children = node.children();
+        while let Ok(Some(child)) = children.next() {
+            visit_types(dwarf, unit, child, map);
+        }
+    }
+
+    visit_types(dwarf, unit, root, &mut map);
+    map
+}
+
+fn extract_debug_functions<R: gimli::Reader>(
+    dwarf: &gimli::Dwarf<ReaderWrapper<R>>,
+    units: &[Unit<ReaderWrapper<R>>],
+    sections: &Sections,
+    relocations: &BTreeMap<SectionTarget, RelocationKind>,
+    section_map: &RangeMap<SectionIndex>,
+    is_64bit: bool,
+) -> Vec<DebugFunction> {
+    let mut out = Vec::new();
+    for unit in units {
+        let types = collect_unit_types(dwarf, &unit.raw_unit);
+        let Ok(mut tree) = unit.raw_unit.entries_tree(None) else {
+            continue;
+        };
+        let Ok(root) = tree.root() else {
+            continue;
+        };
+
+        #[allow(clippy::too_many_arguments)]
+        fn collect_vars<R: gimli::Reader>(
+            dwarf: &gimli::Dwarf<ReaderWrapper<R>>,
+            unit: &Unit<ReaderWrapper<R>>,
+            sections: &Sections,
+            relocations: &BTreeMap<SectionTarget, RelocationKind>,
+            section_map: &RangeMap<SectionIndex>,
+            is_64bit: bool,
+            types: &HashMap<usize, RawDebugType>,
+            node: gimli::EntriesTreeNode<ReaderWrapper<R>>,
+            scope_ranges: &[(u32, u64, u64)],
+            vars: &mut Vec<DebugVariable>,
+        ) {
+            let entry = node.entry();
+            let tag = entry.tag();
+            match tag {
+                gimli::DW_TAG_formal_parameter | gimli::DW_TAG_variable => {
+                    let name = entry
+                        .attr_value(gimli::DW_AT_name)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| dwarf.attr_string(&unit.raw_unit, v).ok())
+                        .and_then(|s| s.to_string_lossy().ok().map(|c| c.into_owned()));
+                    let Some(name) = name else {
+                        return;
+                    };
+                    if name.is_empty() || name.starts_with("__") {
+                        return;
+                    }
+                    let decl_line = entry
+                        .attr_value(gimli::DW_AT_decl_line)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.udata_value())
+                        .unwrap_or(0) as u32;
+                    let ty = entry
+                        .attr_value(gimli::DW_AT_type)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| read_type_ref(&v))
+                        .map(|tk| resolve_raw_type(types, tk, 0))
+                        .unwrap_or_else(|| DebugType::Opaque { name: "?".to_string(), size: 4 });
+                    let location_expr = entry
+                        .attr_value(gimli::DW_AT_location)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| read_expr_bytes(&v))
+                        .unwrap_or_default();
+                    if !location_expr.is_empty() {
+                        vars.push(DebugVariable {
+                            name,
+                            is_parameter: tag == gimli::DW_TAG_formal_parameter,
+                            decl_line,
+                            ty,
+                            location_expr,
+                            scope_ranges: scope_ranges.to_vec(),
+                        });
+                    }
+                }
+                gimli::DW_TAG_lexical_block => {
+                    let mut parser = AttributeParser::new(0, is_64bit);
+                    if let Ok(iter) = iter_attributes(dwarf, &unit.raw_unit, entry.offset()) {
+                        for pair in iter.flatten() {
+                            let _ = parser.try_match_attribute(sections, relocations, dwarf, unit, pair.0, pair.1);
+                        }
+                    }
+                    let mut block_ranges = Vec::new();
+                    let _ = parser.for_each_range(sections, relocations, section_map, unit, |source| {
+                        if !source.offset_range.is_empty() {
+                            block_ranges.push((
+                                source.section_index.raw() as u32,
+                                source.offset_range.start,
+                                source.offset_range.end,
+                            ));
+                        }
+                    });
+                    let next_ranges = if block_ranges.is_empty() {
+                        scope_ranges.to_vec()
+                    } else {
+                        block_ranges
+                    };
+                    let mut children = node.children();
+                    while let Ok(Some(child)) = children.next() {
+                        collect_vars(dwarf, unit, sections, relocations, section_map, is_64bit, types, child, &next_ranges, vars);
+                    }
+                }
+                gimli::DW_TAG_inlined_subroutine => {}
+                _ => {
+                    let mut children = node.children();
+                    while let Ok(Some(child)) = children.next() {
+                        collect_vars(dwarf, unit, sections, relocations, section_map, is_64bit, types, child, scope_ranges, vars);
+                    }
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn walk_subprograms<R: gimli::Reader>(
+            dwarf: &gimli::Dwarf<ReaderWrapper<R>>,
+            unit: &Unit<ReaderWrapper<R>>,
+            sections: &Sections,
+            relocations: &BTreeMap<SectionTarget, RelocationKind>,
+            section_map: &RangeMap<SectionIndex>,
+            is_64bit: bool,
+            types: &HashMap<usize, RawDebugType>,
+            node: gimli::EntriesTreeNode<ReaderWrapper<R>>,
+            out: &mut Vec<DebugFunction>,
+        ) {
+            let entry = node.entry();
+            if entry.tag() == gimli::DW_TAG_subprogram {
+                let mut parser = AttributeParser::new(0, is_64bit);
+                if let Ok(iter) = iter_attributes(dwarf, &unit.raw_unit, entry.offset()) {
+                    for pair in iter.flatten() {
+                        let _ = parser.try_match_attribute(sections, relocations, dwarf, unit, pair.0, pair.1);
+                    }
+                }
+                let mut ranges = Vec::new();
+                let _ = parser.for_each_range(sections, relocations, section_map, unit, |source| {
+                    if !source.offset_range.is_empty() {
+                        ranges.push((
+                            source.section_index.raw() as u32,
+                            source.offset_range.start,
+                            source.offset_range.end,
+                        ));
+                    }
+                });
+                if !ranges.is_empty() {
+                    let name = entry
+                        .attr_value(gimli::DW_AT_name)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| dwarf.attr_string(&unit.raw_unit, v).ok())
+                        .and_then(|s| s.to_string_lossy().ok().map(|c| c.into_owned()))
+                        .unwrap_or_default();
+                    let decl_file = parser.decl_file.and_then(|idx| unit.paths.get(idx)).map(|p| p.to_string());
+                    let decl_line = parser.decl_line.unwrap_or(0);
+                    let return_type = entry
+                        .attr_value(gimli::DW_AT_type)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| read_type_ref(&v))
+                        .map(|tk| resolve_raw_type(types, tk, 0));
+                    let frame_base_expr = entry
+                        .attr_value(gimli::DW_AT_frame_base)
+                        .ok()
+                        .flatten()
+                        .and_then(|v| read_expr_bytes(&v))
+                        .unwrap_or_default();
+                    let mut variables = Vec::new();
+                    let mut children = node.children();
+                    while let Ok(Some(child)) = children.next() {
+                        collect_vars(dwarf, unit, sections, relocations, section_map, is_64bit, types, child, &[], &mut variables);
+                    }
+                    if !name.is_empty() {
+                        out.push(DebugFunction {
+                            name,
+                            decl_file,
+                            decl_line,
+                            return_type,
+                            frame_base_expr,
+                            ranges,
+                            variables,
+                        });
+                    }
+                    return;
+                }
+            }
+            let mut children = node.children();
+            while let Ok(Some(child)) = children.next() {
+                walk_subprograms(dwarf, unit, sections, relocations, section_map, is_64bit, types, child, out);
+            }
+        }
+
+        walk_subprograms(dwarf, unit, sections, relocations, section_map, is_64bit, &types, root, &mut out);
+    }
+    out
 }

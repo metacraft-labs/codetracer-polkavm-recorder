@@ -58,9 +58,30 @@ pub fn set_thread_local_gas_limit(limit: Option<i64>) {
 const CTFS_FORMAT: TraceEventsFileFormat = TraceEventsFileFormat::Ctfs;
 
 use crate::dwarf_variables::DwarfVariableInfo;
+use crate::elf_debug::{ElfDebugInfo, decode_value, type_byte_size};
 use crate::host_functions::{self, HostFunctionHandler, NoOpHostFunctionHandler};
 use crate::solidity;
 use crate::source_map::SourceMapper;
+
+fn is_user_source_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    if s.is_empty() || s.starts_with('<') {
+        return false;
+    }
+    if s.starts_with("/nix/store/") || s.contains("/.cargo/registry/") || s.contains("/rustc/") {
+        return false;
+    }
+    true
+}
+
+fn read_guest_utf8(instance: &mut polkavm::RawInstance, ptr: u64, len: u64) -> Option<String> {
+    if len == 0 || len > 4096 {
+        return None;
+    }
+    let addr = u32::try_from(ptr).ok()?;
+    let bytes = instance.read_memory(addr, len as u32).ok()?;
+    String::from_utf8(bytes).ok()
+}
 
 /// The main tracer struct that captures PolkaVM execution traces.
 pub struct PolkaVmTracer {
@@ -90,6 +111,16 @@ impl PolkaVmTracer {
     /// 4. Writes a CTFS multi-stream `.ct` bundle plus
     ///    `trace_metadata.json` and `trace_paths.json` to `out_dir`.
     pub fn trace_program(blob_path: &Path, blob_bytes: &[u8], out_dir: &Path) -> Result<()> {
+        Self::trace_program_with_debug(blob_path, blob_bytes, out_dir, None)
+    }
+
+    /// Trace a PolkaVM program with optional ELF DWARF debug metadata.
+    pub fn trace_program_with_debug(
+        blob_path: &Path,
+        blob_bytes: &[u8],
+        out_dir: &Path,
+        elf_debug: Option<&ElfDebugInfo>,
+    ) -> Result<()> {
         // -- 1. Parse the program blob ---------------------------------------------------
         let blob = ProgramBlob::parse(blob_bytes.to_vec().into())
             .map_err(|e| eyre!("failed to parse program blob: {e}"))?;
@@ -177,7 +208,19 @@ impl PolkaVmTracer {
         };
 
         // -- 5. Create the trace writer (CTFS only) --------------------------------------
-        let program_str = blob_path.to_string_lossy();
+        let primary_user_path: Option<PathBuf> = if elf_debug.is_some() {
+            source_mapper
+                .distinct_paths()
+                .find(|p| is_user_source_path(p))
+                .map(|p| p.to_path_buf())
+        } else {
+            None
+        };
+        let program_str = primary_user_path
+            .as_deref()
+            .unwrap_or(blob_path)
+            .to_string_lossy()
+            .into_owned();
         let mut tracer = PolkaVmTracer {
             writer: create_trace_writer(&program_str, &[], CTFS_FORMAT),
             reg_type_id: None,
@@ -252,51 +295,18 @@ impl PolkaVmTracer {
         // the calltrace (the vscode-extension WDIO smoke tests among them) need
         // that depth-0 frame to be a real event, and it is.  The matching
         // ``register_return`` is emitted in finish_trace.
-        TraceWriter::start(&mut *tracer.writer, blob_path, Line(1));
+        let start_path = primary_user_path.as_deref().unwrap_or(blob_path);
+        TraceWriter::start(&mut *tracer.writer, start_path, Line(1));
 
         // Register the "u32/u64" type for register values.
         let reg_type_id = TraceWriter::ensure_type_id(&mut *tracer.writer, TypeKind::Int, "u64");
         tracer.reg_type_id = Some(reg_type_id);
 
         // Register a Seq type id for the synthetic `args` variable
-        // (A0..A5 packed as a Sequence ValueRecord).  This satisfies
-        // the spec's "collections" requirement that the trace expose
-        // the calling-convention argument vector as a structured
-        // ValueRecord::Sequence rather than as six independent Int
-        // register snapshots.  Pre-fix the recorder only emitted Int
-        // snapshots, which is what the `#[ignore]`d
-        // `test_memory_decoded_as_sequence_value_record` regression
-        // pin called out.
+        // (A0..A5 packed as a Sequence ValueRecord).
         let args_seq_type_id =
             TraceWriter::ensure_type_id(&mut *tracer.writer, TypeKind::Seq, "args");
         tracer.args_seq_type_id = Some(args_seq_type_id);
-
-        // Synthesise a Call event for the program's entry point so the
-        // calltrace pane has a root frame to anchor in-program subroutine
-        // call/return events against (and so the function table lists
-        // `main` / `call` / `deploy` rather than only the ecalli targets).
-        // Pre-fix the recorder never registered the entry function, which
-        // (a) left the function table empty for non-ecalli programs, and
-        // (b) meant the very first in-program `register_call` had no
-        // outer frame to nest under.
-        let entry_name: String = module
-            .exports()
-            .find(|e| e.program_counter() == entry_point)
-            .and_then(|e| {
-                core::str::from_utf8(e.symbol().as_bytes())
-                    .ok()
-                    .map(|s| s.to_string())
-            })
-            .unwrap_or_else(|| {
-                if is_solidity {
-                    "call".to_string()
-                } else {
-                    "main".to_string()
-                }
-            });
-        let entry_fn_id =
-            TraceWriter::ensure_function_id(&mut *tracer.writer, &entry_name, blob_path, Line(1));
-        TraceWriter::register_call(&mut *tracer.writer, entry_fn_id, vec![]);
 
         // -- 8. Instantiate and run with step tracing ------------------------------------
         let mut instance = module
@@ -310,14 +320,49 @@ impl PolkaVmTracer {
             instance.set_gas(gas);
         }
 
-        tracer.run_step_loop(
-            &mut instance,
-            &source_mapper,
-            &variable_info,
-            &instruction_at_pc,
-            blob_path,
-            &mut registered_paths,
-        )?;
+        if let Some(debug) = elf_debug {
+            tracer.run_elf_step_loop(
+                &mut instance,
+                entry_point,
+                debug,
+                &source_mapper,
+                &instruction_at_pc,
+                blob_path,
+                &mut registered_paths,
+            )?;
+        } else {
+            let entry_name: String = module
+                .exports()
+                .find(|e| e.program_counter() == entry_point)
+                .and_then(|e| {
+                    core::str::from_utf8(e.symbol().as_bytes())
+                        .ok()
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_else(|| {
+                    if is_solidity {
+                        "call".to_string()
+                    } else {
+                        "main".to_string()
+                    }
+                });
+            let entry_fn_id = TraceWriter::ensure_function_id(
+                &mut *tracer.writer,
+                &entry_name,
+                blob_path,
+                Line(1),
+            );
+            TraceWriter::register_call(&mut *tracer.writer, entry_fn_id, vec![]);
+
+            tracer.run_step_loop(
+                &mut instance,
+                &source_mapper,
+                &variable_info,
+                &instruction_at_pc,
+                blob_path,
+                &mut registered_paths,
+            )?;
+        }
 
         // Close the synthetic ``<toplevel>`` Call frame opened above.
         TraceWriter::register_return(&mut *tracer.writer, NONE_VALUE);
@@ -329,6 +374,515 @@ impl PolkaVmTracer {
             .write_meta_dat("codetracer-polkavm-recorder")
             .map_err(|e| eyre!("{e}"))?;
         tracer.writer.close().map_err(|e| eyre!("{e}"))?;
+
+        Ok(())
+    }
+
+    /// Source-level DWARF step loop for ELF-backed PolkaVM programs.
+    ///
+    /// Emits real Rust function calls/returns (with parameter values and typed
+    /// return values), real Rust local variable snapshots read live from
+    /// PolkaVM guest memory and registers, and decoded `seal_debug_message`
+    /// strings into the Event Log.
+    #[allow(clippy::too_many_arguments)]
+    fn run_elf_step_loop(
+        &mut self,
+        instance: &mut polkavm::RawInstance,
+        entry_point: polkavm_common::program::ProgramCounter,
+        debug: &ElfDebugInfo,
+        source_mapper: &SourceMapper,
+        instruction_at_pc: &HashMap<u32, Instruction>,
+        blob_path: &Path,
+        registered_paths: &mut HashSet<PathBuf>,
+    ) -> Result<()> {
+        struct ActiveFrame {
+            func_idx: Option<usize>,
+            entry_sp: u64,
+            frame_allocated: bool,
+            entered_body: bool,
+            emitted_call: bool,
+            last_values: HashMap<String, Vec<u8>>,
+            last_line: Option<(PathBuf, u32, Option<u32>)>,
+        }
+
+        let mut type_cache: HashMap<String, codetracer_trace_types::TypeId> = HashMap::new();
+        let mut frames: Vec<ActiveFrame> = Vec::new();
+        let mut step_count: u64 = 0;
+
+        let is_user_func = |func_idx: usize| -> bool {
+            let name = debug.functions[func_idx].name.as_str();
+            if matches!(name, "trampoline" | "call_import" | "seal_debug_message") {
+                return false;
+            }
+            debug
+                .function_decl_path(func_idx)
+                .as_deref()
+                .is_some_and(is_user_source_path)
+        };
+
+        // Helper to emit changed/newly-visible DWARF locals for the top user frame.
+        let flush_frame_locals =
+            |writer: &mut dyn TraceWriter,
+             type_cache: &mut HashMap<String, codetracer_trace_types::TypeId>,
+             frame: &mut ActiveFrame,
+             instance: &mut polkavm::RawInstance,
+             sec: u32,
+             off: u64,
+             line: u32,
+             inclusive: bool,
+             force_all: bool| {
+                let Some(fidx) = frame.func_idx else { return };
+                if !frame.emitted_call || !frame.entered_body {
+                    return;
+                }
+                // Once the epilogue restores SP back to entry_sp, stack locals are invalid.
+                if frame.frame_allocated && instance.reg(Reg::SP) == frame.entry_sp {
+                    return;
+                }
+                let func = &debug.functions[fidx];
+                for var in &func.variables {
+                    if !ElfDebugInfo::is_var_in_scope(var, sec, off, line, inclusive) {
+                        continue;
+                    }
+                    let Some(bytes) =
+                        ElfDebugInfo::read_variable_bytes(func, var, instance, frame.entry_sp)
+                    else {
+                        continue;
+                    };
+                    let changed = force_all
+                        || frame
+                            .last_values
+                            .get(&var.name)
+                            .is_none_or(|prev| prev != &bytes);
+                    if !changed {
+                        continue;
+                    }
+                    if let Some(val) = decode_value(&var.ty, &bytes, writer, type_cache) {
+                        TraceWriter::register_variable_with_full_value(writer, &var.name, val);
+                        frame.last_values.insert(var.name.clone(), bytes);
+                    }
+                }
+            };
+
+        // Initialise entry frame.
+        let entry_func_idx = debug.function_at_pc(entry_point.0);
+        let entry_is_user = entry_func_idx.is_some_and(is_user_func);
+        let entry_sp = instance.reg(Reg::SP);
+        if entry_is_user {
+            let fidx = entry_func_idx.unwrap();
+            let func = &debug.functions[fidx];
+            let decl_path = debug
+                .function_decl_path(fidx)
+                .unwrap_or_else(|| blob_path.to_path_buf());
+            ensure_path_with_line_lengths(&mut *self.writer, &decl_path, registered_paths);
+            let fn_id = TraceWriter::ensure_function_id(
+                &mut *self.writer,
+                &func.name,
+                &decl_path,
+                Line(func.decl_line as i64),
+            );
+            TraceWriter::register_call(&mut *self.writer, fn_id, vec![]);
+        }
+        frames.push(ActiveFrame {
+            func_idx: entry_func_idx,
+            entry_sp,
+            frame_allocated: false,
+            entered_body: false,
+            emitted_call: entry_is_user,
+            last_values: HashMap::new(),
+            last_line: None,
+        });
+
+        let arg_regs = [Reg::A0, Reg::A1, Reg::A2, Reg::A3, Reg::A4, Reg::A5];
+
+        loop {
+            let interrupt = instance
+                .run()
+                .map_err(|e| eyre!("PolkaVM execution error: {e}"))?;
+
+            match interrupt {
+                InterruptKind::Step => {
+                    step_count += 1;
+                    let pc = match instance.program_counter() {
+                        Some(pc) => pc,
+                        None => continue,
+                    };
+
+                    // Resolve current ELF source location & DWARF function.
+                    let source_loc = source_mapper.resolve_with_column(pc);
+                    let elf_loc = debug.source_at_pc(pc.0);
+                    let pc_func_idx = debug.function_at_pc(pc.0);
+
+                    // If we entered a user function via a non-call jump (e.g. tail call from
+                    // polkavm_derive export trampoline into `main`), open its Call frame cleanly.
+                    if let Some(fidx) = pc_func_idx
+                        && is_user_func(fidx)
+                        && frames.last().is_none_or(|f| f.func_idx != Some(fidx))
+                    {
+                        let already_in_stack = frames.iter().any(|f| f.func_idx == Some(fidx));
+                        if !already_in_stack {
+                            let func = &debug.functions[fidx];
+                            let decl_path = debug
+                                .function_decl_path(fidx)
+                                .unwrap_or_else(|| blob_path.to_path_buf());
+                            ensure_path_with_line_lengths(
+                                &mut *self.writer,
+                                &decl_path,
+                                registered_paths,
+                            );
+                            let fn_id = TraceWriter::ensure_function_id(
+                                &mut *self.writer,
+                                &func.name,
+                                &decl_path,
+                                Line(func.decl_line as i64),
+                            );
+                            TraceWriter::register_call(&mut *self.writer, fn_id, vec![]);
+                            frames.push(ActiveFrame {
+                                func_idx: Some(fidx),
+                                entry_sp: instance.reg(Reg::SP),
+                                frame_allocated: false,
+                                entered_body: false,
+                                emitted_call: true,
+                                last_values: HashMap::new(),
+                                last_line: None,
+                            });
+                        }
+                    }
+
+                    // Emit step and local variables when executing user source code.
+                    if let (Some((source_path, line, column)), Some((sec, off))) =
+                        (source_loc, elf_loc)
+                        && is_user_source_path(source_path)
+                        && let Some(frame) = frames.last_mut()
+                        && frame.emitted_call
+                        && let Some(fidx) = frame.func_idx
+                        && pc_func_idx == Some(fidx)
+                    {
+                        if instance.reg(Reg::SP) != frame.entry_sp {
+                            frame.frame_allocated = true;
+                        }
+                        let func = &debug.functions[fidx];
+                        // Ignore compiler-attributed bounds-check bounces back to fn header line.
+                        let is_header_bounce = frame.entered_body && line <= func.decl_line;
+                        let now_in_body = !is_header_bounce
+                            && (frame.entered_body
+                                || line > func.decl_line
+                                || (frame.frame_allocated && line >= func.decl_line));
+                        if now_in_body {
+                            frame.entered_body = true;
+
+                            let current_loc = (source_path.to_path_buf(), line, column);
+                            if frame.last_line.as_ref() != Some(&current_loc) {
+                                // Only flush `inclusive = true` (vars declared on prev_l) when
+                                // advancing to a DIFFERENT source line so multi-column steps on
+                                // the same line never flash uninitialized stack slots.
+                                let line_changed = frame
+                                    .last_line
+                                    .as_ref()
+                                    .is_some_and(|(pp, pl, _)| pp != source_path || *pl != line);
+                                if line_changed
+                                    && let Some((_, prev_l, _)) = frame.last_line.as_ref()
+                                {
+                                    let pl = *prev_l;
+                                    flush_frame_locals(
+                                        &mut *self.writer,
+                                        &mut type_cache,
+                                        frame,
+                                        instance,
+                                        sec,
+                                        off,
+                                        pl,
+                                        true,
+                                        false,
+                                    );
+                                }
+                                ensure_path_with_line_lengths(
+                                    &mut *self.writer,
+                                    source_path,
+                                    registered_paths,
+                                );
+                                TraceWriter::register_step_with_column(
+                                    &mut *self.writer,
+                                    source_path,
+                                    Line(line as i64),
+                                    column.map(|c| Line(c as i64)),
+                                );
+                                frame.last_line = Some(current_loc);
+                                // Emit all currently-initialized locals (params + `decl_line < line`)
+                                // on every step so the Variables pane & Value Origin badges are
+                                // always populated at every stop (including inside loop scrubbing).
+                                flush_frame_locals(
+                                    &mut *self.writer,
+                                    &mut type_cache,
+                                    frame,
+                                    instance,
+                                    sec,
+                                    off,
+                                    line,
+                                    false,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+
+                    // Handle subroutine calls & returns.
+                    if let Some(instruction) = instruction_at_pc.get(&pc.0) {
+                        match *instruction {
+                            Instruction::load_imm_and_jump(_ra, _value, target) => {
+                                // Flush any locals updated right before the call.
+                                if let (Some(frame), Some((sec, off))) =
+                                    (frames.last_mut(), elf_loc)
+                                    && let Some((_, pl, _)) = frame.last_line.as_ref()
+                                {
+                                    let pl = *pl;
+                                    flush_frame_locals(
+                                        &mut *self.writer,
+                                        &mut type_cache,
+                                        frame,
+                                        instance,
+                                        sec,
+                                        off,
+                                        pl,
+                                        true,
+                                        false,
+                                    );
+                                }
+
+                                let callee_idx = debug.function_at_pc(target);
+                                let callee_is_user = callee_idx.is_some_and(is_user_func);
+                                if callee_is_user {
+                                    let fidx = callee_idx.unwrap();
+                                    let func = &debug.functions[fidx];
+                                    let decl_path = debug
+                                        .function_decl_path(fidx)
+                                        .unwrap_or_else(|| blob_path.to_path_buf());
+                                    ensure_path_with_line_lengths(
+                                        &mut *self.writer,
+                                        &decl_path,
+                                        registered_paths,
+                                    );
+
+                                    // Stage real Rust parameter arguments from A0..A5 before Call.
+                                    let mut reg_idx = 0usize;
+                                    for param in func.variables.iter().filter(|v| v.is_parameter) {
+                                        let sz = type_byte_size(&param.ty) as usize;
+                                        if sz == 0 || sz > 4 || reg_idx >= arg_regs.len() {
+                                            reg_idx += sz.div_ceil(4).max(1);
+                                            continue;
+                                        }
+                                        let raw = instance.reg(arg_regs[reg_idx]) as u32;
+                                        let bytes = raw.to_le_bytes();
+                                        if let Some(val) = decode_value(
+                                            &param.ty,
+                                            &bytes[..sz],
+                                            &mut *self.writer,
+                                            &mut type_cache,
+                                        ) {
+                                            let _ = TraceWriter::arg(
+                                                &mut *self.writer,
+                                                &param.name,
+                                                val,
+                                            );
+                                        }
+                                        reg_idx += 1;
+                                    }
+
+                                    let callee_fn_id = TraceWriter::ensure_function_id(
+                                        &mut *self.writer,
+                                        &func.name,
+                                        &decl_path,
+                                        Line(func.decl_line as i64),
+                                    );
+                                    TraceWriter::register_call(
+                                        &mut *self.writer,
+                                        callee_fn_id,
+                                        vec![],
+                                    );
+                                }
+                                frames.push(ActiveFrame {
+                                    func_idx: callee_idx,
+                                    entry_sp: instance.reg(Reg::SP),
+                                    frame_allocated: false,
+                                    entered_body: false,
+                                    emitted_call: callee_is_user,
+                                    last_values: HashMap::new(),
+                                    last_line: None,
+                                });
+                            }
+                            Instruction::jump_indirect(base, _offset) if base.get() == Reg::RA => {
+                                if let Some(mut popped) = frames.pop()
+                                    && popped.emitted_call
+                                {
+                                    if let (Some((sec, off)), Some((_, pl, _))) =
+                                        (elf_loc, popped.last_line.as_ref())
+                                    {
+                                        let pl = *pl;
+                                        flush_frame_locals(
+                                            &mut *self.writer,
+                                            &mut type_cache,
+                                            &mut popped,
+                                            instance,
+                                            sec,
+                                            off,
+                                            pl,
+                                            true,
+                                            false,
+                                        );
+                                    }
+                                    let ret_val = popped
+                                        .func_idx
+                                        .and_then(|fidx| {
+                                            debug.decode_return_value(
+                                                fidx,
+                                                instance,
+                                                &mut *self.writer,
+                                                &mut type_cache,
+                                            )
+                                        })
+                                        .unwrap_or(NONE_VALUE);
+                                    TraceWriter::register_return(&mut *self.writer, ret_val);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                InterruptKind::Finished => {
+                    // Close any remaining user frames cleanly with their return value.
+                    while let Some(popped) = frames.pop() {
+                        if popped.emitted_call {
+                            let ret_val = popped
+                                .func_idx
+                                .and_then(|fidx| {
+                                    debug.decode_return_value(
+                                        fidx,
+                                        instance,
+                                        &mut *self.writer,
+                                        &mut type_cache,
+                                    )
+                                })
+                                .unwrap_or(NONE_VALUE);
+                            TraceWriter::register_return(&mut *self.writer, ret_val);
+                        }
+                    }
+                    eprintln!("Execution finished after {} steps", step_count);
+                    let result = instance.reg(Reg::A0);
+                    eprintln!("Return value (A0): {}", result);
+                    break;
+                }
+                InterruptKind::Ecalli(index) => {
+                    let seal_name = host_functions::ecalli_display_name(index);
+                    let display_name = if self.is_solidity {
+                        solidity::solidity_ecalli_display_name(&seal_name)
+                    } else {
+                        seal_name.clone()
+                    };
+                    eprintln!(
+                        "Host function {}({}) at step {} (pc: {:?})",
+                        display_name,
+                        index,
+                        step_count,
+                        instance.program_counter()
+                    );
+
+                    if index == 28 {
+                        let msg =
+                            read_guest_utf8(instance, instance.reg(Reg::A0), instance.reg(Reg::A1))
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "msg_ptr={:#x} msg_len={}",
+                                        instance.reg(Reg::A0),
+                                        instance.reg(Reg::A1),
+                                    )
+                                });
+                        TraceWriter::register_special_event(
+                            &mut *self.writer,
+                            EventLogKind::Write,
+                            "seal_debug_message",
+                            &msg,
+                        );
+                    } else {
+                        let reg_type_id = self.reg_type_id.unwrap();
+                        for (idx, reg) in arg_regs.iter().enumerate() {
+                            let value = ValueRecord::Int {
+                                i: instance.reg(*reg) as i64,
+                                type_id: reg_type_id,
+                            };
+                            let _ = TraceWriter::arg(&mut *self.writer, &format!("a{idx}"), value);
+                        }
+                        let fn_id = TraceWriter::ensure_function_id(
+                            &mut *self.writer,
+                            &display_name,
+                            blob_path,
+                            Line(0),
+                        );
+                        TraceWriter::register_call(&mut *self.writer, fn_id, vec![]);
+                        TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+                    }
+
+                    let handled = self.host_handler.handle_ecalli(index, instance);
+                    if !handled {
+                        TraceWriter::register_special_event(
+                            &mut *self.writer,
+                            EventLogKind::Error,
+                            "unhandled_host_function",
+                            &format!("name={display_name} index={index}"),
+                        );
+                        break;
+                    }
+                }
+                InterruptKind::Trap => {
+                    let trap_pc = instance.program_counter();
+                    TraceWriter::register_special_event(
+                        &mut *self.writer,
+                        EventLogKind::Error,
+                        "polkavm_trap",
+                        &format!("step={step_count} pc={trap_pc:?}"),
+                    );
+                    while let Some(popped) = frames.pop() {
+                        if popped.emitted_call {
+                            TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+                        }
+                    }
+                    break;
+                }
+                InterruptKind::Segfault(segfault) => {
+                    TraceWriter::register_special_event(
+                        &mut *self.writer,
+                        EventLogKind::Error,
+                        "polkavm_segfault",
+                        &format!(
+                            "step={step_count} pc={:?} page_address={:#x} page_size={} write_protected={}",
+                            instance.program_counter(),
+                            segfault.page_address,
+                            segfault.page_size,
+                            segfault.is_write_protected,
+                        ),
+                    );
+                    while let Some(popped) = frames.pop() {
+                        if popped.emitted_call {
+                            TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+                        }
+                    }
+                    break;
+                }
+                InterruptKind::NotEnoughGas => {
+                    TraceWriter::register_special_event(
+                        &mut *self.writer,
+                        EventLogKind::Error,
+                        "polkavm_out_of_gas",
+                        &format!("step={step_count}"),
+                    );
+                    while let Some(popped) = frames.pop() {
+                        if popped.emitted_call {
+                            TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
 
         Ok(())
     }
@@ -957,15 +1511,23 @@ impl PolkaVmTracer {
                         }
                         28 => {
                             // seal_debug_message(msg_ptr, msg_len)
+                            let msg = read_guest_utf8(
+                                instance,
+                                instance.reg(Reg::A0),
+                                instance.reg(Reg::A1),
+                            )
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "msg_ptr={:#x} msg_len={}",
+                                    instance.reg(Reg::A0),
+                                    instance.reg(Reg::A1),
+                                )
+                            });
                             TraceWriter::register_special_event(
                                 &mut *self.writer,
                                 EventLogKind::Write,
                                 "seal_debug_message",
-                                &format!(
-                                    "msg_ptr={:#x} msg_len={}",
-                                    instance.reg(Reg::A0),
-                                    instance.reg(Reg::A1),
-                                ),
+                                &msg,
                             );
                         }
                         _ => {}
@@ -1280,5 +1842,83 @@ fn describe_memory_access(
             indirect("store_indirect_u64", base, off, 8)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codetracer_trace_types::TraceLowLevelEvent;
+
+    #[test]
+    fn is_user_source_path_filters_stdlib_and_synthetic() {
+        assert!(!is_user_source_path(Path::new("")));
+        assert!(!is_user_source_path(Path::new("<synthetic>")));
+        assert!(!is_user_source_path(Path::new(
+            "/nix/store/abc-rust/lib.rs"
+        )));
+        assert!(!is_user_source_path(Path::new(
+            "/home/u/.cargo/registry/src/crate/lib.rs"
+        )));
+        assert!(!is_user_source_path(Path::new(
+            "/rustc/abcdef/library/core/src/ops.rs"
+        )));
+        assert!(is_user_source_path(Path::new("src/main.rs")));
+        assert!(is_user_source_path(Path::new("/tmp/project/lib.rs")));
+    }
+
+    #[test]
+    fn seal_debug_message_decodes_guest_utf8_string() {
+        use polkavm_common::program::{Instruction, InstructionSetKind, RawReg};
+        use polkavm_common::writer::ProgramBlobBuilder;
+
+        let msg = b"hello polkavm";
+        // PolkaVM maps read-only program data at 0x10000.
+        let ro_addr: u32 = 0x10000;
+
+        let mut builder = ProgramBlobBuilder::new(InstructionSetKind::Latest32);
+        builder.set_stack_size(4096);
+        builder.set_ro_data(msg.to_vec());
+        builder.set_ro_data_size(msg.len() as u32);
+        builder.set_code(
+            &[
+                Instruction::load_imm(RawReg::from(Reg::A0), ro_addr),
+                Instruction::load_imm(RawReg::from(Reg::A1), msg.len() as u32),
+                Instruction::ecalli(28),
+                Instruction::jump_indirect(RawReg::from(Reg::RA), 0),
+            ],
+            &[],
+        );
+        builder.add_export_by_basic_block(0, b"main");
+        let blob_bytes = builder.into_vec().expect("build blob");
+
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let blob_path = scratch.path().join("debug_msg.polkavm");
+        std::fs::write(&blob_path, &blob_bytes).expect("write blob");
+        let out_dir = scratch.path().join("trace");
+
+        PolkaVmTracer::trace_program(&blob_path, &blob_bytes, &out_dir).expect("trace");
+
+        let ct = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "ct"))
+            .expect(".ct container");
+        let events =
+            codetracer_trace_reader::ctfs_reader::read_trace_from_ctfs(&ct).expect("decode");
+        let debug_msgs: Vec<&str> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                TraceLowLevelEvent::Event(record)
+                    if record.kind == EventLogKind::Write
+                        && record.metadata == "seal_debug_message" =>
+                {
+                    Some(record.content.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(debug_msgs, vec!["hello polkavm"]);
     }
 }

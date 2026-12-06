@@ -93,10 +93,14 @@ fn a_rust_guest_recorded_from_its_elf_steps_through_its_source() {
     let events = codetracer_trace_reader::ctfs_reader::read_trace_from_ctfs(&ct).expect("decode");
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut steps: Vec<(PathBuf, i64)> = Vec::new();
+    let mut functions: Vec<String> = Vec::new();
+    let mut variable_names: Vec<String> = Vec::new();
     for event in events {
         match event {
             TraceLowLevelEvent::Path(p) => paths.push(p),
             TraceLowLevelEvent::Step(s) => steps.push((paths[s.path_id.0].clone(), s.line.0)),
+            TraceLowLevelEvent::Function(f) => functions.push(f.name),
+            TraceLowLevelEvent::VariableName(name) => variable_names.push(name),
             _ => {}
         }
     }
@@ -134,4 +138,14 @@ fn a_rust_guest_recorded_from_its_elf_steps_through_its_source() {
         vec![17, 16, 18, 19, 20],
         "compute()'s statements, in order, each at its own line; flow_test.rs steps: {source_lines:?}"
     );
+    assert!(
+        functions.iter().any(|name| name == "compute"),
+        "expected DWARF function name `compute` in trace functions: {functions:?}"
+    );
+    for expected_var in ["a", "b", "sum_val", "doubled"] {
+        assert!(
+            variable_names.iter().any(|name| name == expected_var),
+            "expected DWARF local variable `{expected_var}` in trace variables: {variable_names:?}"
+        );
+    }
 }
