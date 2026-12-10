@@ -125,6 +125,14 @@ impl ShadowCallStack {
         }
     }
 
+    /// A call by a dynamic jump to `address`.
+    fn call_to(&self, address: u32) -> FrameTransition {
+        FrameTransition::Call {
+            name: self.callee_name(address),
+            pc: self.resolve(address),
+        }
+    }
+
     /// How many open frames a jump to `target` closes: every frame above
     /// and including the innermost one whose return address is `target`.
     fn frames_closed_by(&self, target: u32) -> Option<usize> {
@@ -159,14 +167,17 @@ impl ShadowCallStack {
         match *instruction {
             Instruction::load_imm_and_jump(link, value, target) if link.get() == Reg::RA => {
                 self.frames.push(Some(value));
-                FrameTransition::Call(format!("fn_at_pc_{target}"))
+                FrameTransition::Call {
+                    name: format!("fn_at_pc_{target}"),
+                    pc: Some(target),
+                }
             }
             Instruction::load_imm_and_jump_indirect(link, base, value, offset)
                 if link.get() == Reg::RA =>
             {
                 let target = (reg(base.get()) as u32).wrapping_add(offset);
                 self.frames.push(Some(value));
-                FrameTransition::Call(self.callee_name(target))
+                self.call_to(target)
             }
             Instruction::jump_indirect(base, offset) if base.get() == Reg::RA => {
                 let target = (reg(Reg::RA) as u32).wrapping_add(offset);
@@ -175,7 +186,7 @@ impl ShadowCallStack {
                     FrameTransition::Return(closed)
                 } else {
                     self.frames.push(None);
-                    FrameTransition::Call(self.callee_name(target))
+                    self.call_to(target)
                 }
             }
             _ => FrameTransition::None,
@@ -232,10 +243,78 @@ impl PendingStep {
 #[derive(Debug, PartialEq, Eq)]
 enum FrameTransition {
     None,
-    /// A call into the named function.
-    Call(String),
+    /// A call into the named function, which starts at `pc` when the
+    /// target is code.
+    Call {
+        name: String,
+        pc: Option<u32>,
+    },
     /// Returns from this many frames, innermost first.
     Return(usize),
+}
+
+/// The call-frame tracking both step loops share: the shadow call stack,
+/// driven only by instructions known to have run.
+///
+/// Each reported step is held (`PendingStep`) until the next interrupt.
+/// PolkaVM reports a basic block's first instruction before it charges
+/// the block's gas, so `NotEnoughGas` means the held instruction never
+/// ran and changes no frame; any other interrupt means it ran (or, for
+/// `Trap` and `Segfault`, was attempted and faulted). Registers are
+/// captured when the step is reported: they are the instruction's inputs.
+struct FrameTracker {
+    stack: ShadowCallStack,
+    pending: Option<PendingStep>,
+}
+
+impl FrameTracker {
+    /// Tracking for an entry point whose own frame returns to
+    /// `entry_return_address` (the RA the host set).
+    fn new(entry_return_address: u32, jump_table: Vec<u32>) -> Self {
+        Self {
+            stack: ShadowCallStack {
+                frames: vec![Some(entry_return_address)],
+                jump_table,
+            },
+            pending: None,
+        }
+    }
+
+    /// A step was reported for `instruction` (when it has one) at `pc`.
+    fn report_step(
+        &mut self,
+        instruction: Option<Instruction>,
+        pc: polkavm_common::program::ProgramCounter,
+        step_count: u64,
+        instance: &polkavm::RawInstance,
+    ) {
+        self.pending = instruction
+            .map(|instruction| PendingStep::capture(instruction, pc, step_count, instance));
+    }
+
+    /// `interrupt` came after the held step: when its instruction ran, the
+    /// step and the frame change it made.
+    fn settle(&mut self, interrupt: &InterruptKind) -> Option<(PendingStep, FrameTransition)> {
+        let step = self.pending.take()?;
+        if matches!(interrupt, InterruptKind::NotEnoughGas) {
+            return None;
+        }
+        let transition = self
+            .stack
+            .transition(&step.instruction, |reg| step.reg(reg));
+        Some((step, transition))
+    }
+
+    /// A frame entered without a call (a tail jump into a function). It
+    /// closes with the frame below it.
+    fn enter_without_call(&mut self) {
+        self.stack.frames.push(None);
+    }
+
+    /// Close every open frame, when execution ends; how many there were.
+    fn close_all(&mut self) -> usize {
+        self.stack.close_all()
+    }
 }
 
 /// The main tracer struct that captures PolkaVM execution traces.
@@ -480,6 +559,7 @@ impl PolkaVmTracer {
                 debug,
                 &source_mapper,
                 &instruction_at_pc,
+                jump_table,
                 blob_path,
                 &mut registered_paths,
             )?;
@@ -546,6 +626,7 @@ impl PolkaVmTracer {
         debug: &ElfDebugInfo,
         source_mapper: &SourceMapper,
         instruction_at_pc: &HashMap<u32, Instruction>,
+        jump_table: Vec<u32>,
         blob_path: &Path,
         registered_paths: &mut HashSet<PathBuf>,
     ) -> Result<()> {
@@ -648,11 +729,134 @@ impl PolkaVmTracer {
         });
 
         let arg_regs = [Reg::A0, Reg::A1, Reg::A2, Reg::A3, Reg::A4, Reg::A5];
+        // The shadow call stack the bytecode loop uses too, so both follow
+        // the same calls and returns (see `FrameTracker`). Its frames
+        // pair one-to-one with `frames`.
+        let mut tracker = FrameTracker::new(instance.reg(Reg::RA) as u32, jump_table);
 
         loop {
             let interrupt = instance
                 .run()
                 .map_err(|e| eyre!("PolkaVM execution error: {e}"))?;
+
+            // The frame change of the step before, if its instruction ran.
+            // The registers and memory read here are those after it ran: a
+            // call or return changes only RA and the PC, so the arguments,
+            // the return value and the stack are as they were.
+            if let Some((step, transition)) = tracker.settle(&interrupt) {
+                let elf_loc = debug.source_at_pc(step.pc.0);
+                match transition {
+                    FrameTransition::Call { pc: target, .. } => {
+                        // Flush any locals updated right before the call.
+                        if let (Some(frame), Some((sec, off))) = (frames.last_mut(), elf_loc)
+                            && let Some((_, pl, _)) = frame.last_line.as_ref()
+                        {
+                            let pl = *pl;
+                            flush_frame_locals(
+                                &mut *self.writer,
+                                &mut type_cache,
+                                frame,
+                                instance,
+                                sec,
+                                off,
+                                pl,
+                                true,
+                                false,
+                            );
+                        }
+
+                        let callee_idx = target.and_then(|pc| debug.function_at_pc(pc));
+                        let callee_is_user = callee_idx.is_some_and(is_user_func);
+                        if callee_is_user {
+                            let fidx = callee_idx.unwrap();
+                            let func = &debug.functions[fidx];
+                            let decl_path = debug
+                                .function_decl_path(fidx)
+                                .unwrap_or_else(|| blob_path.to_path_buf());
+                            ensure_path_with_line_lengths(
+                                &mut *self.writer,
+                                &decl_path,
+                                registered_paths,
+                            );
+
+                            // Stage real Rust parameter arguments from A0..A5 before Call.
+                            let mut reg_idx = 0usize;
+                            for param in func.variables.iter().filter(|v| v.is_parameter) {
+                                let sz = type_byte_size(&param.ty) as usize;
+                                if sz == 0 || sz > 4 || reg_idx >= arg_regs.len() {
+                                    reg_idx += sz.div_ceil(4).max(1);
+                                    continue;
+                                }
+                                let raw = instance.reg(arg_regs[reg_idx]) as u32;
+                                let bytes = raw.to_le_bytes();
+                                if let Some(val) = decode_value(
+                                    &param.ty,
+                                    &bytes[..sz],
+                                    &mut *self.writer,
+                                    &mut type_cache,
+                                ) {
+                                    let _ = TraceWriter::arg(&mut *self.writer, &param.name, val);
+                                }
+                                reg_idx += 1;
+                            }
+
+                            let callee_fn_id = TraceWriter::ensure_function_id(
+                                &mut *self.writer,
+                                &func.name,
+                                &decl_path,
+                                Line(func.decl_line as i64),
+                            );
+                            TraceWriter::register_call(&mut *self.writer, callee_fn_id, vec![]);
+                        }
+                        frames.push(ActiveFrame {
+                            func_idx: callee_idx,
+                            entry_sp: instance.reg(Reg::SP),
+                            frame_allocated: false,
+                            entered_body: false,
+                            emitted_call: callee_is_user,
+                            last_values: HashMap::new(),
+                            last_line: None,
+                        });
+                    }
+                    FrameTransition::Return(closed) => {
+                        for _ in 0..closed {
+                            if let Some(mut popped) = frames.pop()
+                                && popped.emitted_call
+                            {
+                                if let (Some((sec, off)), Some((_, pl, _))) =
+                                    (elf_loc, popped.last_line.as_ref())
+                                {
+                                    let pl = *pl;
+                                    flush_frame_locals(
+                                        &mut *self.writer,
+                                        &mut type_cache,
+                                        &mut popped,
+                                        instance,
+                                        sec,
+                                        off,
+                                        pl,
+                                        true,
+                                        false,
+                                    );
+                                }
+                                let ret_val = popped
+                                    .func_idx
+                                    .and_then(|fidx| {
+                                        debug.decode_return_value(
+                                            fidx,
+                                            instance,
+                                            &mut *self.writer,
+                                            &mut type_cache,
+                                        )
+                                    })
+                                    .unwrap_or(NONE_VALUE);
+                                TraceWriter::register_return(&mut *self.writer, ret_val);
+                            }
+                        }
+                    }
+                    FrameTransition::None => {}
+                }
+            }
 
             match interrupt {
                 InterruptKind::Step => {
@@ -691,6 +895,7 @@ impl PolkaVmTracer {
                                 Line(func.decl_line as i64),
                             );
                             TraceWriter::register_call(&mut *self.writer, fn_id, vec![]);
+                            tracker.enter_without_call();
                             frames.push(ActiveFrame {
                                 func_idx: Some(fidx),
                                 entry_sp: instance.reg(Reg::SP),
@@ -780,127 +985,14 @@ impl PolkaVmTracer {
                         }
                     }
 
-                    // Handle subroutine calls & returns.
-                    if let Some(instruction) = instruction_at_pc.get(&pc.0) {
-                        match *instruction {
-                            Instruction::load_imm_and_jump(_ra, _value, target) => {
-                                // Flush any locals updated right before the call.
-                                if let (Some(frame), Some((sec, off))) =
-                                    (frames.last_mut(), elf_loc)
-                                    && let Some((_, pl, _)) = frame.last_line.as_ref()
-                                {
-                                    let pl = *pl;
-                                    flush_frame_locals(
-                                        &mut *self.writer,
-                                        &mut type_cache,
-                                        frame,
-                                        instance,
-                                        sec,
-                                        off,
-                                        pl,
-                                        true,
-                                        false,
-                                    );
-                                }
-
-                                let callee_idx = debug.function_at_pc(target);
-                                let callee_is_user = callee_idx.is_some_and(is_user_func);
-                                if callee_is_user {
-                                    let fidx = callee_idx.unwrap();
-                                    let func = &debug.functions[fidx];
-                                    let decl_path = debug
-                                        .function_decl_path(fidx)
-                                        .unwrap_or_else(|| blob_path.to_path_buf());
-                                    ensure_path_with_line_lengths(
-                                        &mut *self.writer,
-                                        &decl_path,
-                                        registered_paths,
-                                    );
-
-                                    // Stage real Rust parameter arguments from A0..A5 before Call.
-                                    let mut reg_idx = 0usize;
-                                    for param in func.variables.iter().filter(|v| v.is_parameter) {
-                                        let sz = type_byte_size(&param.ty) as usize;
-                                        if sz == 0 || sz > 4 || reg_idx >= arg_regs.len() {
-                                            reg_idx += sz.div_ceil(4).max(1);
-                                            continue;
-                                        }
-                                        let raw = instance.reg(arg_regs[reg_idx]) as u32;
-                                        let bytes = raw.to_le_bytes();
-                                        if let Some(val) = decode_value(
-                                            &param.ty,
-                                            &bytes[..sz],
-                                            &mut *self.writer,
-                                            &mut type_cache,
-                                        ) {
-                                            let _ = TraceWriter::arg(
-                                                &mut *self.writer,
-                                                &param.name,
-                                                val,
-                                            );
-                                        }
-                                        reg_idx += 1;
-                                    }
-
-                                    let callee_fn_id = TraceWriter::ensure_function_id(
-                                        &mut *self.writer,
-                                        &func.name,
-                                        &decl_path,
-                                        Line(func.decl_line as i64),
-                                    );
-                                    TraceWriter::register_call(
-                                        &mut *self.writer,
-                                        callee_fn_id,
-                                        vec![],
-                                    );
-                                }
-                                frames.push(ActiveFrame {
-                                    func_idx: callee_idx,
-                                    entry_sp: instance.reg(Reg::SP),
-                                    frame_allocated: false,
-                                    entered_body: false,
-                                    emitted_call: callee_is_user,
-                                    last_values: HashMap::new(),
-                                    last_line: None,
-                                });
-                            }
-                            Instruction::jump_indirect(base, _offset) if base.get() == Reg::RA => {
-                                if let Some(mut popped) = frames.pop()
-                                    && popped.emitted_call
-                                {
-                                    if let (Some((sec, off)), Some((_, pl, _))) =
-                                        (elf_loc, popped.last_line.as_ref())
-                                    {
-                                        let pl = *pl;
-                                        flush_frame_locals(
-                                            &mut *self.writer,
-                                            &mut type_cache,
-                                            &mut popped,
-                                            instance,
-                                            sec,
-                                            off,
-                                            pl,
-                                            true,
-                                            false,
-                                        );
-                                    }
-                                    let ret_val = popped
-                                        .func_idx
-                                        .and_then(|fidx| {
-                                            debug.decode_return_value(
-                                                fidx,
-                                                instance,
-                                                &mut *self.writer,
-                                                &mut type_cache,
-                                            )
-                                        })
-                                        .unwrap_or(NONE_VALUE);
-                                    TraceWriter::register_return(&mut *self.writer, ret_val);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                    // Hold this step's frame change until the next interrupt
+                    // shows its instruction ran.
+                    tracker.report_step(
+                        instruction_at_pc.get(&pc.0).copied(),
+                        pc,
+                        step_count,
+                        instance,
+                    );
                 }
                 InterruptKind::Finished => {
                     // Close any remaining user frames cleanly with their return value.
@@ -1059,26 +1151,16 @@ impl PolkaVmTracer {
         let mut prev_line: Option<(PathBuf, u32, Option<u32>)> = None;
         // The entry point's own frame (the `register_call` emitted by the
         // caller) returns to the address the host put in RA.
-        let mut call_stack = ShadowCallStack {
-            frames: vec![Some(instance.reg(Reg::RA) as u32)],
-            jump_table,
-        };
-        let mut pending: Option<PendingStep> = None;
+        let mut frames = FrameTracker::new(instance.reg(Reg::RA) as u32, jump_table);
 
         loop {
             let interrupt = instance
                 .run()
                 .map_err(|e| eyre!("PolkaVM execution error: {e}"))?;
 
-            // PolkaVM reports a basic block's first instruction (Step)
-            // before it charges the block's gas, so `NotEnoughGas` means
-            // the last reported instruction never ran: its effects are
-            // dropped. Any other interrupt means it ran (or, for `Trap`
-            // and `Segfault`, was attempted and faulted).
-            if let Some(step) = pending.take()
-                && !matches!(interrupt, InterruptKind::NotEnoughGas)
-            {
-                self.apply_step_effects(&step, &mut call_stack, blob_path);
+            // The effects of the step before, if its instruction ran.
+            if let Some((step, transition)) = frames.settle(&interrupt) {
+                self.apply_step_effects(&step, transition, blob_path);
             }
 
             match interrupt {
@@ -1164,9 +1246,12 @@ impl PolkaVmTracer {
                     // (see `PendingStep`): after this step's variables and
                     // before the next step, which lands in the callee or
                     // back in the caller.
-                    pending = instruction_at_pc.get(&pc.0).map(|&instruction| {
-                        PendingStep::capture(instruction, pc, step_count, instance)
-                    });
+                    frames.report_step(
+                        instruction_at_pc.get(&pc.0).copied(),
+                        pc,
+                        step_count,
+                        instance,
+                    );
                 }
                 InterruptKind::Finished => {
                     // The entry point's frame closed when it jumped back
@@ -1512,30 +1597,26 @@ impl PolkaVmTracer {
         // call stack (the entry point's included, when it did not return
         // to the host) gets exactly one Return, so the trace's calls and
         // returns balance and a trap closes every frame it unwound.
-        for _ in 0..call_stack.close_all() {
+        for _ in 0..frames.close_all() {
             TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
         }
 
         Ok(())
     }
 
-    /// Apply the trace effects of a step whose instruction ran: the
-    /// Call / Return it makes on the shadow call stack, and the
-    /// divide-by-zero and misaligned-access events.
+    /// Apply the trace effects of a step whose instruction ran: its
+    /// frame change (`transition`), and the divide-by-zero and
+    /// misaligned-access events.
     fn apply_step_effects(
         &mut self,
         step: &PendingStep,
-        call_stack: &mut ShadowCallStack,
+        transition: FrameTransition,
         blob_path: &Path,
     ) {
-        match call_stack.transition(&step.instruction, |reg| step.reg(reg)) {
-            FrameTransition::Call(callee_name) => {
-                let callee_fn_id = TraceWriter::ensure_function_id(
-                    &mut *self.writer,
-                    &callee_name,
-                    blob_path,
-                    Line(0),
-                );
+        match transition {
+            FrameTransition::Call { name, .. } => {
+                let callee_fn_id =
+                    TraceWriter::ensure_function_id(&mut *self.writer, &name, blob_path, Line(0));
                 TraceWriter::register_call(&mut *self.writer, callee_fn_id, vec![]);
             }
             FrameTransition::Return(closed) => {
@@ -1871,6 +1952,13 @@ mod tests {
             }
         }
 
+        fn call_at(pc: u32) -> FrameTransition {
+            FrameTransition::Call {
+                name: format!("fn_at_pc_{pc}"),
+                pc: Some(pc),
+            }
+        }
+
         fn jump_indirect(base: Reg) -> Instruction {
             Instruction::jump_indirect(RawReg::from(base), 0)
         }
@@ -1883,7 +1971,7 @@ mod tests {
                     &Instruction::load_imm_and_jump(RawReg::from(Reg::RA), 2, 7),
                     regs(&[])
                 ),
-                FrameTransition::Call("fn_at_pc_7".to_string())
+                call_at(7)
             );
             assert_eq!(
                 stack.transition(&jump_indirect(Reg::RA), regs(&[(Reg::RA, 2)])),
@@ -1902,12 +1990,15 @@ mod tests {
             let mut stack = entered();
             assert_eq!(
                 stack.transition(&jump_indirect(Reg::RA), regs(&[(Reg::RA, 4)])),
-                FrameTransition::Call("fn_at_pc_20".to_string()),
+                call_at(20),
                 "computed dispatch to jump-table entry 1"
             );
             assert_eq!(
                 stack.transition(&jump_indirect(Reg::RA), regs(&[(Reg::RA, 0xFFFF_F000)])),
-                FrameTransition::Call("fn_at_addr_0xfffff000".to_string()),
+                FrameTransition::Call {
+                    name: "fn_at_addr_0xfffff000".to_string(),
+                    pc: None
+                },
                 "dispatch to an address with no code"
             );
             assert_eq!(
@@ -1986,7 +2077,7 @@ mod tests {
             );
             assert_eq!(
                 stack.transition(&call, regs(&[(Reg::RA, 2)])),
-                FrameTransition::Call("fn_at_pc_10".to_string()),
+                call_at(10),
                 "the target is RA's value before the return address 4 replaces it"
             );
             assert_eq!(
