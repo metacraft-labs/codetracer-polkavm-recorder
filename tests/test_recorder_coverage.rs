@@ -5231,6 +5231,107 @@ fn test_misaligned_access_emits_io_error() {
 
     // A misaligned access that also faults says it trapped.
     assert_misaligned_trapping_access();
+
+    // Every decoded form wider than a byte, misaligned.
+    assert_misaligned_every_form();
+}
+
+// misaligned_every_form_test: on the 64-bit ISA, every load and store
+// form the recorder decodes that is wider than a byte (direct and
+// indirect; register, immediate-value and load forms), each at an
+// address one past a multiple of its width. Each raises the error.
+fn misaligned_every_form_program(r: u32) -> Vec<(Instruction, &'static str, u32)> {
+    let a = r + 1;
+    vec![
+        (asm::load_u16(A1, a), "load_u16", 2),
+        (asm::load_i16(A1, a), "load_i16", 2),
+        (asm::load_u32(A1, a), "load_u32", 4),
+        (asm::load_i32(A1, a), "load_i32", 4),
+        (asm::load_u64(A1, a), "load_u64", 8),
+        (asm::store_u16(A1, a), "store_u16", 2),
+        (asm::store_u32(A1, a), "store_u32", 4),
+        (asm::store_u64(A1, a), "store_u64", 8),
+        (asm::store_imm_u16(a, 1), "store_imm_u16", 2),
+        (asm::store_imm_u32(a, 1), "store_imm_u32", 4),
+        (asm::store_imm_u64(a, 1), "store_imm_u64", 8),
+        (asm::load_indirect_u16(A1, A0, 1), "load_indirect_u16", 2),
+        (asm::load_indirect_i16(A1, A0, 1), "load_indirect_i16", 2),
+        (asm::load_indirect_u32(A1, A0, 1), "load_indirect_u32", 4),
+        (asm::load_indirect_i32(A1, A0, 1), "load_indirect_i32", 4),
+        (asm::load_indirect_u64(A1, A0, 1), "load_indirect_u64", 8),
+        (asm::store_indirect_u16(A1, A0, 1), "store_indirect_u16", 2),
+        (asm::store_indirect_u32(A1, A0, 1), "store_indirect_u32", 4),
+        (asm::store_indirect_u64(A1, A0, 1), "store_indirect_u64", 8),
+        (
+            asm::store_imm_indirect_u16(A0, 1, 1),
+            "store_imm_indirect_u16",
+            2,
+        ),
+        (
+            asm::store_imm_indirect_u32(A0, 1, 1),
+            "store_imm_indirect_u32",
+            4,
+        ),
+        (
+            asm::store_imm_indirect_u64(A0, 1, 1),
+            "store_imm_indirect_u64",
+            8,
+        ),
+    ]
+}
+
+fn assert_misaligned_every_form() {
+    let r = rw_data_address();
+    let forms = misaligned_every_form_program(r);
+    // A0 holds the base of the indirect forms; the forms follow it.
+    let mut code = vec![asm::load_imm(A0, r)];
+    code.extend(forms.iter().map(|(instruction, ..)| *instruction));
+    code.push(asm::ret());
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_misaligned_access_emits_io_error",
+        "misaligned_every_form_test",
+        &build_blob_with_isa(&code, InstructionSetKind::Latest64),
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+    let steps = step_snapshots(&doc);
+    assert_eq!(steps.len(), code.len(), "one step per instruction");
+
+    let got: Vec<(i64, &str, &str)> = io_events(&doc)
+        .iter()
+        .map(|e| {
+            (
+                e["step_id"].as_i64().expect("step_id"),
+                e["metadata"].as_str().unwrap_or(""),
+                e["text"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    // Form i is instruction i + 1, after the base load.
+    let texts: Vec<String> = forms
+        .iter()
+        .enumerate()
+        .map(|(i, (_, op, size))| {
+            format!(
+                "step={} op={op} addr={:#x} size={size} trapped=false",
+                i + 2,
+                r + 1
+            )
+        })
+        .collect();
+    let want: Vec<(i64, &str, &str)> = texts
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            (
+                steps[i + 1].index,
+                "polkavm_misaligned_access",
+                text.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(got, want, "an error for each misaligned form, in order");
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
 }
 
 // misaligned_trap_test: on the 64-bit ISA, a 4-byte load at an odd
