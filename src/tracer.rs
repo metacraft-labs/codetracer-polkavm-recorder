@@ -1430,26 +1430,15 @@ impl PolkaVmTracer {
                                 &format!("beneficiary_ptr={:#x}", instance.reg(Reg::A0)),
                             );
                         }
-                        19 => {
-                            // seal_hash_keccak_256(input_ptr, input_len, output_ptr)
+                        18..=21 => {
+                            // seal_hash_sha2_256 (18), seal_hash_keccak_256
+                            // (19), seal_hash_blake2_256 (20) and
+                            // seal_hash_blake2_128 (21) share one ABI:
+                            // (input_ptr, input_len, output_ptr).
                             TraceWriter::register_special_event(
                                 &mut *self.writer,
                                 EventLogKind::TraceLogEvent,
-                                "seal_hash_keccak_256",
-                                &format!(
-                                    "input_ptr={:#x} input_len={} output_ptr={:#x}",
-                                    instance.reg(Reg::A0),
-                                    instance.reg(Reg::A1),
-                                    instance.reg(Reg::A2),
-                                ),
-                            );
-                        }
-                        20 => {
-                            // seal_hash_blake2_256(input_ptr, input_len, output_ptr)
-                            TraceWriter::register_special_event(
-                                &mut *self.writer,
-                                EventLogKind::TraceLogEvent,
-                                "seal_hash_blake2_256",
+                                &seal_name,
                                 &format!(
                                     "input_ptr={:#x} input_len={} output_ptr={:#x}",
                                     instance.reg(Reg::A0),

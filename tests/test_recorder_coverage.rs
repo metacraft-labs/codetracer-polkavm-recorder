@@ -3019,6 +3019,16 @@ fn test_pallet_revive_transfer_via_ct_print_full() {
         a2.contains(&0x1100),
         "A2 should snapshot the amount pointer 0x1100; got {a2:?}"
     );
+
+    // The call boundary, exactly: the call record's args and the ecalli
+    // step's registers hold the destination and amount pointers/lengths.
+    let doc = record_host_program(
+        "test_pallet_revive_transfer_via_ct_print_full",
+        "pallet_revive_transfer_test",
+        &pallet_revive_transfer_program(),
+    );
+    assert_host_calls(&doc, &[("seal_transfer", [0x1000, 32, 0x1100, 16, 0, 0])]);
+    assert_host_events(&doc, &[]);
 }
 
 // ===========================================================================
@@ -5422,5 +5432,276 @@ fn test_move_reg_and_load_imm_via_ct_print_full() {
         "move_reg_and_load_imm_test_32",
         &move_reg_and_load_imm_program_32(),
         InstructionSetKind::Latest32,
+    );
+}
+
+// ===========================================================================
+// pallet-revive host calls: each `ecalli` is a leaf frame named by its
+// canonical host function, whose call record carries A0..A5 as `a0..a5`
+// and whose entry step snapshots those registers (the call boundary).
+// ===========================================================================
+
+/// Assert the trace's host calls, in order: each a leaf frame inside main
+/// with its canonical name, exactly these A0..A5 values as call args and
+/// at its call boundary, and exactly one exit.
+fn assert_host_calls(doc: &serde_json::Value, expected: &[(&str, [i64; 6])]) {
+    let entries = call_entries(doc);
+    let names: Vec<&str> = entries
+        .iter()
+        .map(|e| e["function"].as_str().expect("call_entry.function"))
+        .collect();
+    let mut want = vec!["<toplevel>", "main"];
+    want.extend(expected.iter().map(|(name, _)| *name));
+    assert_eq!(names, want, "the call table: canonical host-function names");
+    let main_key = &entries[1]["call_key"];
+    let steps = step_snapshots(doc);
+    let events = doc["events"].as_array().expect("events array");
+    for (entry, (name, args)) in entries[2..].iter().zip(expected) {
+        assert_eq!(
+            entry["depth"].as_i64(),
+            Some(2),
+            "{name} is called from main"
+        );
+        assert_eq!(
+            &entry["parent_call_key"], main_key,
+            "{name} is called from main"
+        );
+        let call_args: Vec<(String, i64)> = entry["args"]
+            .as_array()
+            .expect("call_entry.args")
+            .iter()
+            .map(|a| {
+                (
+                    a["varname"].as_str().expect("arg name").to_string(),
+                    a["value"]["i"].as_i64().expect("arg value"),
+                )
+            })
+            .collect();
+        let want_args: Vec<(String, i64)> = args
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (format!("a{i}"), *v))
+            .collect();
+        assert_eq!(call_args, want_args, "{name}'s call args are A0..A5");
+        let exits: Vec<&serde_json::Value> = events
+            .iter()
+            .filter(|e| e["kind"] == "call_exit" && e["call_key"] == entry["call_key"])
+            .collect();
+        assert_eq!(exits.len(), 1, "{name} exits exactly once");
+        assert_eq!(
+            exits[0]["exit_step"], entry["entry_step"],
+            "{name} is a leaf call"
+        );
+        let boundary = steps
+            .iter()
+            .find(|s| Some(s.index) == entry["entry_step"].as_i64())
+            .unwrap_or_else(|| panic!("{name}'s entry step is in the trace"));
+        assert_eq!(
+            boundary.function, *name,
+            "the call boundary step is the ecalli"
+        );
+        assert_eq!(
+            boundary.args,
+            Some(*args),
+            "the args Sequence at {name}'s call boundary"
+        );
+        for (i, v) in args.iter().enumerate() {
+            assert_eq!(
+                boundary.regs[&format!("arg{i}")],
+                *v,
+                "A{i} at {name}'s call boundary"
+            );
+        }
+    }
+}
+
+/// Assert the trace's io events, in order, as (kind, tag, text), each at
+/// the entry step of the host call it belongs to.
+fn assert_host_events(doc: &serde_json::Value, expected: &[(&str, &str, &str, &str)]) {
+    let io = io_events(doc);
+    let got: Vec<(&str, &str, &str)> = io
+        .iter()
+        .map(|e| {
+            (
+                e["io_kind"].as_str().unwrap_or(""),
+                e["metadata"].as_str().unwrap_or(""),
+                e["text"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    let want: Vec<(&str, &str, &str)> = expected.iter().map(|(_, k, t, x)| (*k, *t, *x)).collect();
+    assert_eq!(got, want, "io events: (kind, tag, text)");
+    let entries = call_entries(doc);
+    for (event, (host, ..)) in io.iter().zip(expected) {
+        let entry = entries
+            .iter()
+            .find(|e| e["function"] == *host)
+            .unwrap_or_else(|| panic!("{host} is called"));
+        assert_eq!(
+            event["step_id"], entry["entry_step"],
+            "{host}'s event is at its call"
+        );
+    }
+}
+
+fn record_host_program(
+    test_name: &str,
+    blob_basename: &str,
+    code: &[Instruction],
+) -> serde_json::Value {
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        test_name,
+        blob_basename,
+        &build_blob_with_isa(code, InstructionSetKind::Latest32),
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+    doc
+}
+
+#[test]
+fn test_pallet_revive_storage_full_cycle() {
+    let doc = record_host_program(
+        "test_pallet_revive_storage_full_cycle",
+        "pallet_revive_storage_test",
+        &pallet_revive_storage_program(),
+    );
+    assert_host_calls(
+        &doc,
+        &[
+            ("seal_set_storage", [0x1000, 4, 0x1100, 8, 0, 0]),
+            ("seal_get_storage", [0x1000, 4, 0x2000, 0x2200, 0, 0]),
+        ],
+    );
+    assert_host_events(
+        &doc,
+        &[
+            (
+                "seal_set_storage",
+                "TraceLogEvent",
+                "seal_set_storage",
+                "key_ptr=0x1000 key_len=4 value_ptr=0x1100 value_len=8",
+            ),
+            (
+                "seal_get_storage",
+                "TraceLogEvent",
+                "seal_get_storage",
+                "key_ptr=0x1000 key_len=4 out_ptr=0x2000 out_len_ptr=0x2200",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn test_pallet_revive_event_via_ct_print_full() {
+    let doc = record_host_program(
+        "test_pallet_revive_event_via_ct_print_full",
+        "pallet_revive_event_test",
+        &pallet_revive_event_program(),
+    );
+    assert_host_calls(
+        &doc,
+        &[("seal_deposit_event", [0x2000, 64, 0x2100, 128, 0, 0])],
+    );
+    assert_host_events(
+        &doc,
+        &[(
+            "seal_deposit_event",
+            "EvmEvent",
+            "ink_deposit_event",
+            "topics_ptr=0x2000 topics_len=64 data_ptr=0x2100 data_len=128",
+        )],
+    );
+}
+
+// pallet_revive_hash_test: the four hash host functions on one input
+// buffer, each writing to its own output buffer.
+fn pallet_revive_hash_family_program() -> Vec<Instruction> {
+    let mut code = Vec::new();
+    for (index, out) in [(18u32, 0x3100u32), (19, 0x3200), (20, 0x3300), (21, 0x3400)] {
+        code.push(asm::load_imm(A0, 0x3000));
+        code.push(asm::load_imm(A1, 32));
+        code.push(asm::load_imm(A2, out));
+        code.push(asm::ecalli(index));
+    }
+    code.push(asm::ret());
+    code
+}
+
+#[test]
+fn test_pallet_revive_hash_family_via_ct_print_full() {
+    let doc = record_host_program(
+        "test_pallet_revive_hash_family_via_ct_print_full",
+        "pallet_revive_hash_test",
+        &pallet_revive_hash_family_program(),
+    );
+    let hashes = [
+        ("seal_hash_sha2_256", 0x3100),
+        ("seal_hash_keccak_256", 0x3200),
+        ("seal_hash_blake2_256", 0x3300),
+        ("seal_hash_blake2_128", 0x3400),
+    ];
+    let calls: Vec<(&str, [i64; 6])> = hashes
+        .iter()
+        .map(|(name, out)| (*name, [0x3000, 32, *out, 0, 0, 0]))
+        .collect();
+    assert_host_calls(&doc, &calls);
+    let texts: Vec<String> = hashes
+        .iter()
+        .map(|(_, out)| format!("input_ptr=0x3000 input_len=32 output_ptr={out:#x}"))
+        .collect();
+    let events: Vec<(&str, &str, &str, &str)> = hashes
+        .iter()
+        .zip(&texts)
+        .map(|((name, _), text)| (*name, "TraceLogEvent", *name, text.as_str()))
+        .collect();
+    assert_host_events(&doc, &events);
+}
+
+// pallet_revive_cross_contract_call_test: `seal_call` then
+// `seal_instantiate`, against the recorder's stub host handler.
+fn pallet_revive_cross_contract_program() -> Vec<Instruction> {
+    let mut code = pallet_revive_cross_contract_call_program();
+    code.pop(); // the trailing `ret`
+    code.extend([
+        // seal_instantiate: code hash, value, gas, input buffer, output
+        asm::load_imm(A0, 0x6000),
+        asm::load_imm(A1, 0x6100),
+        asm::load_imm(A2, 2_000_000),
+        asm::load_imm(A3, 0x6200),
+        asm::load_imm(A4, 96),
+        asm::load_imm(A5, 0x6300),
+        asm::ecalli(8),
+        asm::ret(),
+    ]);
+    code
+}
+
+#[test]
+fn test_pallet_revive_cross_contract_call_via_ct_print_full() {
+    let doc = record_host_program(
+        "test_pallet_revive_cross_contract_call_via_ct_print_full",
+        "pallet_revive_cross_contract_call_test",
+        &pallet_revive_cross_contract_program(),
+    );
+    assert_host_calls(
+        &doc,
+        &[
+            ("seal_call", [0x5000, 0x5100, 1_000_000, 0x5200, 64, 0x5300]),
+            (
+                "seal_instantiate",
+                [0x6000, 0x6100, 2_000_000, 0x6200, 96, 0x6300],
+            ),
+        ],
+    );
+    assert_host_events(
+        &doc,
+        &[(
+            "seal_call",
+            "TraceLogEvent",
+            "seal_call",
+            "dest_ptr=0x5000 value_ptr=0x5100 gas_limit=1000000 input_ptr=0x5200 input_len=64 output_ptr=0x5300",
+        )],
     );
 }
