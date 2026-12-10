@@ -136,42 +136,46 @@ impl ShadowCallStack {
 
     /// The frame change `instruction` makes when it runs with the register
     /// values `reg` reads (its inputs: step tracing stops before an
-    /// instruction runs), applied to the stack.
+    /// instruction runs), applied to the stack. Only RA carries return
+    /// addresses, as in the RISC-V calling convention PolkaVM code follows:
     ///
     ///   * `load_imm_and_jump(RA, ret, callee)` and
     ///     `load_imm_and_jump_indirect(RA, base, ret, off)` link `ret` into
     ///     RA and jump: a call returning to `ret`. The indirect form's
     ///     target is computed from `base` before the link is written.
-    ///   * an indirect jump whose target is the return address of an open
-    ///     frame returns from that frame and every frame above it.
-    ///   * any other `jump_indirect(RA, _)` is computed dispatch: a call.
-    ///     Other indirect jumps (jump tables, computed goto) change no
-    ///     frame.
+    ///     Linking into another register is a load and a jump, no call.
+    ///   * `jump_indirect(RA, _)` to the return address of an open frame
+    ///     returns from that frame and every frame above it; to any other
+    ///     address it is computed dispatch: a call.
+    ///   * an indirect jump through any other register (a jump table, a
+    ///     computed goto) changes no frame, even when it lands on an open
+    ///     frame's return address: in recursive code that address is also
+    ///     ordinary code of the callee.
     fn transition(
         &mut self,
         instruction: &Instruction,
         reg: impl Fn(Reg) -> u64,
     ) -> FrameTransition {
         match *instruction {
-            Instruction::load_imm_and_jump(_ra, value, target) => {
+            Instruction::load_imm_and_jump(link, value, target) if link.get() == Reg::RA => {
                 self.frames.push(Some(value));
                 FrameTransition::Call(format!("fn_at_pc_{target}"))
             }
-            Instruction::load_imm_and_jump_indirect(_ra, base, value, offset) => {
+            Instruction::load_imm_and_jump_indirect(link, base, value, offset)
+                if link.get() == Reg::RA =>
+            {
                 let target = (reg(base.get()) as u32).wrapping_add(offset);
                 self.frames.push(Some(value));
                 FrameTransition::Call(self.callee_name(target))
             }
-            Instruction::jump_indirect(base, offset) => {
-                let target = (reg(base.get()) as u32).wrapping_add(offset);
+            Instruction::jump_indirect(base, offset) if base.get() == Reg::RA => {
+                let target = (reg(Reg::RA) as u32).wrapping_add(offset);
                 if let Some(closed) = self.frames_closed_by(target) {
                     self.frames.truncate(self.frames.len() - closed);
                     FrameTransition::Return(closed)
-                } else if base.get() == Reg::RA {
+                } else {
                     self.frames.push(None);
                     FrameTransition::Call(self.callee_name(target))
-                } else {
-                    FrameTransition::None
                 }
             }
             _ => FrameTransition::None,
@@ -183,6 +187,44 @@ impl ShadowCallStack {
         let open = self.frames.len();
         self.frames.clear();
         open
+    }
+}
+
+/// A step whose instruction has been reported but may not have run.
+///
+/// PolkaVM reports a basic block's first instruction before charging the
+/// block's gas, so the effects of a step (a Call or Return, an error
+/// event) are held until the next interrupt shows the instruction ran.
+/// The registers are captured when the step is reported: they are the
+/// instruction's inputs.
+struct PendingStep {
+    instruction: Instruction,
+    pc: polkavm_common::program::ProgramCounter,
+    step_count: u64,
+    regs: [u64; Reg::ALL.len()],
+}
+
+impl PendingStep {
+    fn capture(
+        instruction: Instruction,
+        pc: polkavm_common::program::ProgramCounter,
+        step_count: u64,
+        instance: &polkavm::RawInstance,
+    ) -> Self {
+        let mut regs = [0; Reg::ALL.len()];
+        for reg in Reg::ALL {
+            regs[reg as usize] = instance.reg(reg);
+        }
+        Self {
+            instruction,
+            pc,
+            step_count,
+            regs,
+        }
+    }
+
+    fn reg(&self, reg: Reg) -> u64 {
+        self.regs[reg as usize]
     }
 }
 
@@ -1024,11 +1066,23 @@ impl PolkaVmTracer {
             frames: vec![Some(instance.reg(Reg::RA) as u32)],
             jump_table,
         };
+        let mut pending: Option<PendingStep> = None;
 
         loop {
             let interrupt = instance
                 .run()
                 .map_err(|e| eyre!("PolkaVM execution error: {e}"))?;
+
+            // PolkaVM reports a basic block's first instruction (Step)
+            // before it charges the block's gas, so `NotEnoughGas` means
+            // the last reported instruction never ran: its effects are
+            // dropped. Any other interrupt means it ran (or, for `Trap`
+            // and `Segfault`, was attempted and faulted).
+            if let Some(step) = pending.take()
+                && !matches!(interrupt, InterruptKind::NotEnoughGas)
+            {
+                self.apply_step_effects(&step, &mut call_stack, blob_path);
+            }
 
             match interrupt {
                 InterruptKind::Step => {
@@ -1106,98 +1160,16 @@ impl PolkaVmTracer {
                     //     tables, computed goto) stay plain steps.
                     //
                     // Step tracing fires *before* the instruction at PC
-                    // executes, so the registers read here are the
-                    // instruction's inputs, the Call is emitted before the
-                    // jump happens (the next Step lands at the callee) and
-                    // the Return before the return-jump happens.
-                    if let Some(instruction) = instruction_at_pc.get(&pc.0) {
-                        match call_stack.transition(instruction, |reg| instance.reg(reg)) {
-                            FrameTransition::Call(callee_name) => {
-                                let callee_fn_id = TraceWriter::ensure_function_id(
-                                    &mut *self.writer,
-                                    &callee_name,
-                                    blob_path,
-                                    Line(0),
-                                );
-                                TraceWriter::register_call(&mut *self.writer, callee_fn_id, vec![]);
-                            }
-                            FrameTransition::Return(closed) => {
-                                for _ in 0..closed {
-                                    TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
-                                }
-                            }
-                            FrameTransition::None => {}
-                        }
-
-                        match *instruction {
-                            // Divide-by-zero detection.
-                            //
-                            // PolkaVM follows RISC-V semantics for div/rem:
-                            // division by zero does NOT trap — it returns
-                            // u32::MAX (unsigned) or -1 (signed); modulo
-                            // by zero returns the dividend.  See
-                            // `polkavm-common/src/operation.rs::divu/div/
-                            //  remu/rem`.
-                            //
-                            // To surface the distinct error taxonomy
-                            // requested by M12 the recorder inspects the
-                            // divisor register *before* the instruction
-                            // executes and emits a `polkavm_divide_by_zero`
-                            // EventLogKind::Error special event when it is
-                            // zero.  Execution continues with the RISC-V
-                            // sentinel result so the rest of the trace
-                            // remains intact; the event surfaces in
-                            // ct-print --full as a single Error io entry.
-                            Instruction::div_unsigned_32(_d, _s1, s2)
-                            | Instruction::div_unsigned_64(_d, _s1, s2)
-                            | Instruction::div_signed_32(_d, _s1, s2)
-                            | Instruction::div_signed_64(_d, _s1, s2)
-                            | Instruction::rem_unsigned_32(_d, _s1, s2)
-                            | Instruction::rem_unsigned_64(_d, _s1, s2)
-                            | Instruction::rem_signed_32(_d, _s1, s2)
-                            | Instruction::rem_signed_64(_d, _s1, s2) => {
-                                let divisor_reg = s2.get();
-                                if instance.reg(divisor_reg) == 0 {
-                                    TraceWriter::register_special_event(
-                                        &mut *self.writer,
-                                        EventLogKind::Error,
-                                        "polkavm_divide_by_zero",
-                                        &format!(
-                                            "step={step_count} pc={:?} divisor_reg={:?}",
-                                            instance.program_counter(),
-                                            divisor_reg,
-                                        ),
-                                    );
-                                }
-                            }
-
-                            _ => {}
-                        }
-
-                        // Misaligned-access detection.
-                        //
-                        // PolkaVM permits unaligned memory access (it does
-                        // NOT enforce alignment), but the trace surfaces a
-                        // load or store at an address that is not a
-                        // multiple of its width as a distinct
-                        // `polkavm_misaligned_access` EventLogKind::Error
-                        // event. Execution continues — PolkaVM performs the
-                        // unaligned access transparently.
-                        if let Some((op_name, addr, size)) =
-                            describe_memory_access(*instruction, instance)
-                            && size > 1
-                            && addr & (size - 1) != 0
-                        {
-                            TraceWriter::register_special_event(
-                                &mut *self.writer,
-                                EventLogKind::Error,
-                                "polkavm_misaligned_access",
-                                &format!(
-                                    "step={step_count} op={op_name} addr={addr:#x} size={size}"
-                                ),
-                            );
-                        }
-                    }
+                    // executes, so the registers captured here are the
+                    // instruction's inputs. The Call / Return and error
+                    // events hold only if the instruction runs, so they
+                    // are applied when the next interrupt shows it did
+                    // (see `PendingStep`): after this step's variables and
+                    // before the next step, which lands in the callee or
+                    // back in the caller.
+                    pending = instruction_at_pc.get(&pc.0).map(|&instruction| {
+                        PendingStep::capture(instruction, pc, step_count, instance)
+                    });
                 }
                 InterruptKind::Finished => {
                     // The entry point's frame closed when it jumped back
@@ -1237,7 +1209,7 @@ impl PolkaVmTracer {
                     let trap_pc = instance.program_counter();
                     let memory_access_info = trap_pc
                         .and_then(|pc| instruction_at_pc.get(&pc.0))
-                        .and_then(|instr| describe_memory_access(*instr, instance));
+                        .and_then(|instr| describe_memory_access(*instr, |reg| instance.reg(reg)));
 
                     if let Some((op_name, effective_addr, access_size)) = memory_access_info {
                         TraceWriter::register_special_event(
@@ -1551,6 +1523,105 @@ impl PolkaVmTracer {
         Ok(())
     }
 
+    /// Apply the trace effects of a step whose instruction ran: the
+    /// Call / Return it makes on the shadow call stack, and the
+    /// divide-by-zero and misaligned-access events.
+    fn apply_step_effects(
+        &mut self,
+        step: &PendingStep,
+        call_stack: &mut ShadowCallStack,
+        blob_path: &Path,
+    ) {
+        match call_stack.transition(&step.instruction, |reg| step.reg(reg)) {
+            FrameTransition::Call(callee_name) => {
+                let callee_fn_id = TraceWriter::ensure_function_id(
+                    &mut *self.writer,
+                    &callee_name,
+                    blob_path,
+                    Line(0),
+                );
+                TraceWriter::register_call(&mut *self.writer, callee_fn_id, vec![]);
+            }
+            FrameTransition::Return(closed) => {
+                for _ in 0..closed {
+                    TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+                }
+            }
+            FrameTransition::None => {}
+        }
+
+        match step.instruction {
+            // Divide-by-zero detection.
+            //
+            // PolkaVM follows RISC-V semantics for div/rem:
+            // division by zero does NOT trap — it returns
+            // u32::MAX (unsigned) or -1 (signed); modulo
+            // by zero returns the dividend.  See
+            // `polkavm-common/src/operation.rs::divu/div/
+            //  remu/rem`.
+            //
+            // To surface the distinct error taxonomy
+            // requested by M12 the recorder inspects the
+            // divisor register *before* the instruction
+            // executes and emits a `polkavm_divide_by_zero`
+            // EventLogKind::Error special event when it is
+            // zero.  Execution continues with the RISC-V
+            // sentinel result so the rest of the trace
+            // remains intact; the event surfaces in
+            // ct-print --full as a single Error io entry.
+            Instruction::div_unsigned_32(_d, _s1, s2)
+            | Instruction::div_unsigned_64(_d, _s1, s2)
+            | Instruction::div_signed_32(_d, _s1, s2)
+            | Instruction::div_signed_64(_d, _s1, s2)
+            | Instruction::rem_unsigned_32(_d, _s1, s2)
+            | Instruction::rem_unsigned_64(_d, _s1, s2)
+            | Instruction::rem_signed_32(_d, _s1, s2)
+            | Instruction::rem_signed_64(_d, _s1, s2) => {
+                let divisor_reg = s2.get();
+                if step.reg(divisor_reg) == 0 {
+                    TraceWriter::register_special_event(
+                        &mut *self.writer,
+                        EventLogKind::Error,
+                        "polkavm_divide_by_zero",
+                        &format!(
+                            "step={} pc={:?} divisor_reg={:?}",
+                            step.step_count,
+                            Some(step.pc),
+                            divisor_reg,
+                        ),
+                    );
+                }
+            }
+
+            _ => {}
+        }
+
+        // Misaligned-access detection.
+        //
+        // PolkaVM permits unaligned memory access (it does
+        // NOT enforce alignment), but the trace surfaces a
+        // load or store at an address that is not a
+        // multiple of its width as a distinct
+        // `polkavm_misaligned_access` EventLogKind::Error
+        // event. Execution continues — PolkaVM performs the
+        // unaligned access transparently.
+        if let Some((op_name, addr, size)) =
+            describe_memory_access(step.instruction, |reg| step.reg(reg))
+            && size > 1
+            && addr & (size - 1) != 0
+        {
+            TraceWriter::register_special_event(
+                &mut *self.writer,
+                EventLogKind::Error,
+                "polkavm_misaligned_access",
+                &format!(
+                    "step={} op={op_name} addr={addr:#x} size={size}",
+                    step.step_count
+                ),
+            );
+        }
+    }
+
     /// Emit the current register values as trace variables.
     ///
     /// When `variable_info` provides resolved names for registers at the
@@ -1714,7 +1785,7 @@ fn register_path_with_table(
 /// off) from a deliberate `trap` instruction or invalid opcode.
 fn describe_memory_access(
     instruction: Instruction,
-    instance: &polkavm::RawInstance,
+    reg: impl Fn(Reg) -> u64,
 ) -> Option<(&'static str, u32, u32)> {
     // PolkaVM addresses are 32-bit: an indirect access adds the offset to
     // the base register's low 32 bits, wrapping (`InterpretedInstance::
@@ -1722,7 +1793,7 @@ fn describe_memory_access(
     // into bit 32.
     let direct = |op_name, imm: u32, size: u32| Some((op_name, imm, size));
     let indirect = |op_name, base: polkavm_common::program::RawReg, imm: u32, size: u32| {
-        let base_val = instance.reg(base.get()) as u32;
+        let base_val = reg(base.get()) as u32;
         Some((op_name, base_val.wrapping_add(imm), size))
     };
 
@@ -1845,7 +1916,7 @@ mod tests {
                 "dispatch to an address with no code"
             );
             assert_eq!(
-                stack.transition(&jump_indirect(Reg::T0), regs(&[(Reg::T0, HOST)])),
+                stack.transition(&jump_indirect(Reg::RA), regs(&[(Reg::RA, HOST)])),
                 FrameTransition::Return(3),
                 "returning to the host closes both dispatch targets and main"
             );
@@ -1860,6 +1931,53 @@ mod tests {
                 FrameTransition::None
             );
             assert_eq!(stack.close_all(), 1, "main is still open");
+        }
+
+        #[test]
+        fn a_jump_through_another_register_to_an_open_return_address_is_no_return() {
+            // Recursive code: the inner activation jumps (through a jump
+            // table) to the code its own call returns to.
+            let mut stack = entered();
+            stack.transition(
+                &Instruction::load_imm_and_jump(RawReg::from(Reg::RA), 2, 7),
+                regs(&[]),
+            );
+            assert_eq!(
+                stack.transition(&jump_indirect(Reg::T0), regs(&[(Reg::T0, 2)])),
+                FrameTransition::None,
+                "the callee keeps running"
+            );
+            assert_eq!(
+                stack.transition(&jump_indirect(Reg::RA), regs(&[(Reg::RA, 2)])),
+                FrameTransition::Return(1),
+                "its own ret returns from it, not from main"
+            );
+            assert_eq!(stack.close_all(), 1, "main is still open");
+        }
+
+        #[test]
+        fn linking_into_another_register_is_no_call() {
+            let mut stack = entered();
+            assert_eq!(
+                stack.transition(
+                    &Instruction::load_imm_and_jump(RawReg::from(Reg::A0), 5, 7),
+                    regs(&[]),
+                ),
+                FrameTransition::None
+            );
+            assert_eq!(
+                stack.transition(
+                    &Instruction::load_imm_and_jump_indirect(
+                        RawReg::from(Reg::A0),
+                        RawReg::from(Reg::T0),
+                        5,
+                        0,
+                    ),
+                    regs(&[(Reg::T0, 2)]),
+                ),
+                FrameTransition::None
+            );
+            assert_eq!(stack.close_all(), 1, "only main is open");
         }
 
         #[test]
