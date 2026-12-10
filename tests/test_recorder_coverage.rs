@@ -2270,6 +2270,16 @@ fn test_bitwise_via_ct_print_full() {
         t0.contains(&shra_rr),
         "T0 should snapshot the reg-reg SHRA result {shra_rr:#x}; got {t0:?}"
     );
+
+    // Exact per-instruction results: every bitwise and shift form, each
+    // shift amount 0, 4, 16 and 31 for the immediate and register forms,
+    // the `_alt` forms, and the 5-bit masking of a register shift amount.
+    record_straight_line(
+        "test_bitwise_via_ct_print_full",
+        "bitwise_exact_test",
+        &bitwise_exact_program(),
+        InstructionSetKind::Latest32,
+    );
 }
 
 // ===========================================================================
@@ -2503,6 +2513,23 @@ fn test_mul_div_via_ct_print_full() {
             "S1 must snapshot divisor {expected:#x}; got {s1:?}"
         );
     }
+
+    // Exact per-instruction results: every multiply form, and each of
+    // div / rem, signed and unsigned, on positive / positive, negative /
+    // positive, positive / negative and INT_MIN / -1, for the 32-bit ISA
+    // and for the 64-bit forms.
+    record_straight_line(
+        "test_mul_div_via_ct_print_full",
+        "mul_div_exact_test",
+        &mul_div_exact_program(),
+        InstructionSetKind::Latest32,
+    );
+    record_straight_line(
+        "test_mul_div_via_ct_print_full",
+        "mul_div_64_test",
+        &mul_div_64_program(),
+        InstructionSetKind::Latest64,
+    );
 }
 
 // ===========================================================================
@@ -4868,4 +4895,532 @@ fn test_not_enough_gas_emits_io_error_and_balances_return() {
         .count();
     assert_eq!(exits, 3, "the loop, main and <toplevel> each exit");
     assert_eq!(writer, BALANCED, "no Return without a matching Call");
+}
+
+// ===========================================================================
+// Exact per-instruction results
+// ===========================================================================
+//
+// Each fixture below is straight-line code: every instruction runs once,
+// at its own line, so the register snapshot of the step after an
+// instruction shows exactly what that instruction wrote
+// (`assert_straight_line_results`). The expected values are computed with
+// Rust's own integer operations, independently of PolkaVM and of the
+// recorder.
+//
+// Register values decode as the register's bits read as an i64. On the
+// 32-bit ISA a register holds 32 bits (`u32` below); on the 64-bit ISA a
+// 32-bit operation sign-extends its result to 64 bits.
+
+/// A 32-bit ISA register value.
+const fn u(value: u32) -> i64 {
+    value as i64
+}
+
+/// A 64-bit ISA register value.
+const fn q(value: u64) -> i64 {
+    value as i64
+}
+
+/// A 64-bit ISA register value written by a 32-bit operation.
+const fn sx(value: u32) -> i64 {
+    value as i32 as i64
+}
+
+type Expect = Option<(&'static str, i64)>;
+
+fn record_straight_line(
+    test_name: &str,
+    blob_basename: &str,
+    program: &[(Instruction, Expect)],
+    isa: InstructionSetKind,
+) -> serde_json::Value {
+    let code: Vec<Instruction> = program.iter().map(|(i, _)| *i).collect();
+    let (doc, source_path, writer) =
+        record_blob_and_dump_full(test_name, blob_basename, &build_blob_with_isa(&code, isa));
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec!["<toplevel>", "main"],
+        "straight-line code makes no call"
+    );
+    assert!(
+        io_events(&doc).is_empty(),
+        "no errors: {:?}",
+        io_events(&doc)
+    );
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+    assert_straight_line_results(&doc, program);
+    doc
+}
+
+const BITWISE_A: u32 = 0xCAFE_F00D;
+const BITWISE_B: u32 = 0x0F0F_0F0F;
+const BITWISE_IMM: u32 = 0x00FF_00FF;
+
+fn bitwise_exact_program() -> Vec<(Instruction, Expect)> {
+    let (a, b, imm) = (BITWISE_A, BITWISE_B, BITWISE_IMM);
+    let sra = |v: u32, n: u32| ((v as i32) >> n) as u32;
+    let mut p = vec![
+        (asm::load_imm(A0, a), Some(("arg0", u(a)))),
+        (asm::load_imm(A1, b), Some(("arg1", u(b)))),
+        (asm::and(S0, A0, A1), Some(("S0", u(a & b)))),
+        (asm::or(S0, A0, A1), Some(("S0", u(a | b)))),
+        (asm::xor(S0, A0, A1), Some(("S0", u(a ^ b)))),
+        (asm::and_imm(S1, A0, imm), Some(("S1", u(a & imm)))),
+        (asm::or_imm(S1, A0, imm), Some(("S1", u(a | imm)))),
+        (asm::xor_imm(S1, A0, imm), Some(("S1", u(a ^ imm)))),
+    ];
+    for n in [0u32, 4, 16, 31] {
+        p.push((
+            asm::shift_logical_left_imm_32(T0, A0, n),
+            Some(("T0", u(a << n))),
+        ));
+        p.push((
+            asm::shift_logical_right_imm_32(T1, A0, n),
+            Some(("T1", u(a >> n))),
+        ));
+        p.push((
+            asm::shift_arithmetic_right_imm_32(T2, A0, n),
+            Some(("T2", u(sra(a, n)))),
+        ));
+        p.push((asm::load_imm(A2, n), Some(("arg2", u(n)))));
+        p.push((
+            asm::shift_logical_left_32(A3, A0, A2),
+            Some(("arg3", u(a << n))),
+        ));
+        p.push((
+            asm::shift_logical_right_32(A4, A0, A2),
+            Some(("arg4", u(a >> n))),
+        ));
+        p.push((
+            asm::shift_arithmetic_right_32(A5, A0, A2),
+            Some(("arg5", u(sra(a, n)))),
+        ));
+    }
+    // The `_alt` forms shift the immediate by the register: d = imm op s.
+    p.push((asm::load_imm(A2, 4), Some(("arg2", 4))));
+    p.push((
+        asm::shift_logical_left_imm_alt_32(T0, A2, a),
+        Some(("T0", u(a << 4))),
+    ));
+    p.push((
+        asm::shift_logical_right_imm_alt_32(T1, A2, a),
+        Some(("T1", u(a >> 4))),
+    ));
+    p.push((
+        asm::shift_arithmetic_right_imm_alt_32(T2, A2, a),
+        Some(("T2", u(sra(a, 4)))),
+    ));
+    // The shift amount is masked to 5 bits: 36 shifts by 4.
+    p.push((asm::load_imm(A2, 36), Some(("arg2", 36))));
+    p.push((
+        asm::shift_logical_left_32(A3, A0, A2),
+        Some(("arg3", u(a << 4))),
+    ));
+    p.push((asm::ret(), None));
+    p
+}
+
+const ARITH_A: u64 = 0x0000_0001_FFFF_FFFE;
+const ARITH_B: u64 = 0x0000_0001_0000_0001;
+
+fn arith_64_exact_program() -> Vec<(Instruction, Expect)> {
+    let (a, b) = (ARITH_A, ARITH_B);
+    let min = 0x8000_0000_0000_0000u64;
+    vec![
+        (asm::load_imm64(A0, a), Some(("arg0", q(a)))),
+        (asm::load_imm64(A1, b), Some(("arg1", q(b)))),
+        // 64-bit sum, and the 32-bit sum of the same registers: the low
+        // halves 0xFFFF_FFFE + 1, sign-extended.
+        (
+            asm::add_64(A2, A0, A1),
+            Some(("arg2", q(0x0000_0002_FFFF_FFFF))),
+        ),
+        (asm::add_32(A3, A0, A1), Some(("arg3", sx(0xFFFF_FFFF)))),
+        (asm::sub_64(A4, A0, A1), Some(("arg4", q(a - b)))),
+        (
+            asm::sub_32(A5, A0, A1),
+            Some(("arg5", sx(0xFFFF_FFFE_u32.wrapping_sub(1)))),
+        ),
+        (asm::mul_64(S0, A0, A1), Some(("S0", q(a.wrapping_mul(b))))),
+        (
+            asm::mul_32(S1, A0, A1),
+            Some(("S1", sx(0xFFFF_FFFE_u32.wrapping_mul(1)))),
+        ),
+        (asm::mul_imm_64(T0, A0, 3), Some(("T0", q(a * 3)))),
+        (asm::add_imm_64(T1, A0, 2), Some(("T1", q(a + 2)))),
+        // A 64-bit immediate operand is the 32-bit immediate sign-extended.
+        (
+            asm::add_imm_64(T2, A0, (-3i32) as u32),
+            Some(("T2", q(a - 3))),
+        ),
+        (
+            asm::negate_and_add_imm_64(T2, A0, 5),
+            Some(("T2", q(5u64.wrapping_sub(a)))),
+        ),
+        (asm::load_imm(A2, 33), Some(("arg2", 33))),
+        (
+            asm::shift_logical_left_64(A3, A0, A2),
+            Some(("arg3", q(a << 33))),
+        ),
+        (
+            asm::shift_logical_left_imm_64(A4, A0, 33),
+            Some(("arg4", q(a << 33))),
+        ),
+        (
+            asm::shift_logical_right_imm_64(A5, A0, 1),
+            Some(("arg5", q(a >> 1))),
+        ),
+        (asm::load_imm64(S0, min), Some(("S0", q(min)))),
+        (
+            asm::shift_arithmetic_right_imm_64(S1, S0, 60),
+            Some(("S1", (min as i64) >> 60)),
+        ),
+        (
+            asm::shift_logical_right_64(T0, S0, A2),
+            Some(("T0", q(min >> 33))),
+        ),
+        (
+            asm::shift_arithmetic_right_64(T1, S0, A2),
+            Some(("T1", (min as i64) >> 33)),
+        ),
+        (asm::ret(), None),
+    ]
+}
+
+#[test]
+fn test_arith_64_via_ct_print_full() {
+    record_straight_line(
+        "test_arith_64_via_ct_print_full",
+        "arith_64_test",
+        &arith_64_exact_program(),
+        InstructionSetKind::Latest64,
+    );
+}
+
+/// Dividend / divisor pairs: positive / positive, negative / positive,
+/// positive / negative and INT_MIN / -1.
+const MUL_DIV_PAIRS: [(i32, i32); 4] = [(100, 7), (-100, 7), (100, -7), (i32::MIN, -1)];
+
+fn mul_div_exact_program() -> Vec<(Instruction, Expect)> {
+    let hi_ss = |a: i32, b: i32| ((i64::from(a) * i64::from(b)) >> 32) as u32;
+    let hi_uu = |a: u32, b: u32| ((u64::from(a) * u64::from(b)) >> 32) as u32;
+    let hi_su = |a: i32, b: u32| ((i64::from(a) * i64::from(b)) >> 32) as u32;
+    let mut p = vec![
+        (asm::load_imm(A0, 6), Some(("arg0", 6))),
+        (asm::load_imm(A1, 7), Some(("arg1", 7))),
+        (asm::mul_32(S0, A0, A1), Some(("S0", 42))),
+        (asm::mul_imm_32(S1, A1, 30), Some(("S1", 210))),
+        (
+            asm::load_imm(A0, 0x7FFF_FFFF),
+            Some(("arg0", u(0x7FFF_FFFF))),
+        ),
+        (
+            asm::load_imm(A1, 0xFFFF_FFFF),
+            Some(("arg1", u(0xFFFF_FFFF))),
+        ),
+        (
+            asm::mul_upper_signed_signed(T0, A0, A0),
+            Some(("T0", u(hi_ss(0x7FFF_FFFF, 0x7FFF_FFFF)))),
+        ),
+        (
+            asm::mul_upper_unsigned_unsigned(T1, A1, A1),
+            Some(("T1", u(hi_uu(0xFFFF_FFFF, 0xFFFF_FFFF)))),
+        ),
+        (
+            asm::mul_upper_signed_unsigned(T2, A1, A0),
+            Some(("T2", u(hi_su(-1, 0x7FFF_FFFF)))),
+        ),
+    ];
+    for (n, d) in MUL_DIV_PAIRS {
+        let (nu, du) = (n as u32, d as u32);
+        p.push((asm::load_imm(A0, nu), Some(("arg0", u(nu)))));
+        p.push((asm::load_imm(A1, du), Some(("arg1", u(du)))));
+        p.push((asm::div_unsigned_32(A2, A0, A1), Some(("arg2", u(nu / du)))));
+        p.push((asm::rem_unsigned_32(A3, A0, A1), Some(("arg3", u(nu % du)))));
+        p.push((
+            asm::div_signed_32(A4, A0, A1),
+            Some(("arg4", u(n.wrapping_div(d) as u32))),
+        ));
+        p.push((
+            asm::rem_signed_32(A5, A0, A1),
+            Some(("arg5", u(n.wrapping_rem(d) as u32))),
+        ));
+    }
+    p.push((asm::ret(), None));
+    p
+}
+
+fn mul_div_64_program() -> Vec<(Instruction, Expect)> {
+    let big: u64 = 0x0000_0003_0000_0005;
+    let mut p = vec![
+        (asm::load_imm64(A0, big), Some(("arg0", q(big)))),
+        (
+            asm::mul_64(S0, A0, A0),
+            Some(("S0", q(big.wrapping_mul(big)))),
+        ),
+        (asm::mul_imm_64(S1, A0, 7), Some(("S1", q(big * 7)))),
+    ];
+    for (n, d) in [
+        (1_000_000_000_007i64, 13i64),
+        (-1_000_000_000_007, 13),
+        (i64::MIN, -1),
+    ] {
+        let (nu, du) = (n as u64, d as u64);
+        p.push((asm::load_imm64(A0, nu), Some(("arg0", n))));
+        p.push((asm::load_imm64(A1, du), Some(("arg1", d))));
+        p.push((asm::div_unsigned_64(A2, A0, A1), Some(("arg2", q(nu / du)))));
+        p.push((asm::rem_unsigned_64(A3, A0, A1), Some(("arg3", q(nu % du)))));
+        p.push((
+            asm::div_signed_64(A4, A0, A1),
+            Some(("arg4", n.wrapping_div(d))),
+        ));
+        p.push((
+            asm::rem_signed_64(A5, A0, A1),
+            Some(("arg5", n.wrapping_rem(d))),
+        ));
+    }
+    p.push((asm::ret(), None));
+    p
+}
+
+fn ext_program_32() -> Vec<(Instruction, Expect)> {
+    vec![
+        (asm::load_imm(A0, 0x80), Some(("arg0", 0x80))),
+        (asm::sign_extend_8(A1, A0), Some(("arg1", u(0xFFFF_FF80)))),
+        // PolkaVM has no zero_extend_8: and_imm with 0xFF is its form.
+        (asm::and_imm(A2, A0, 0xFF), Some(("arg2", 0x80))),
+        (asm::load_imm(A3, 0xFFFF), Some(("arg3", 0xFFFF))),
+        (asm::sign_extend_16(A4, A3), Some(("arg4", u(0xFFFF_FFFF)))),
+        (asm::zero_extend_16(A5, A3), Some(("arg5", 0xFFFF))),
+        // Only the low byte / half-word counts.
+        (asm::load_imm(S0, 0x1234_7F80), Some(("S0", 0x1234_7F80))),
+        (asm::sign_extend_8(S1, S0), Some(("S1", u(0xFFFF_FF80)))),
+        (asm::sign_extend_16(T0, S0), Some(("T0", 0x7F80))),
+        (asm::zero_extend_16(T1, S0), Some(("T1", 0x7F80))),
+        (asm::load_imm(T2, 0x7F), Some(("T2", 0x7F))),
+        (asm::sign_extend_8(T2, T2), Some(("T2", 0x7F))),
+        (asm::ret(), None),
+    ]
+}
+
+fn ext_program_64() -> Vec<(Instruction, Expect)> {
+    vec![
+        (asm::load_imm(A0, 0x80), Some(("arg0", 0x80))),
+        (asm::sign_extend_8(A1, A0), Some(("arg1", -0x80))),
+        (asm::and_imm(A2, A0, 0xFF), Some(("arg2", 0x80))),
+        (asm::load_imm(A3, 0xFFFF), Some(("arg3", 0xFFFF))),
+        (asm::sign_extend_16(A4, A3), Some(("arg4", -1))),
+        (asm::zero_extend_16(A5, A3), Some(("arg5", 0xFFFF))),
+        // The 32-bit width: a 32-bit add of zero sign-extends the low
+        // word into the 64-bit register.
+        (
+            asm::load_imm64(S0, 0x0000_0000_8000_0000),
+            Some(("S0", 0x8000_0000)),
+        ),
+        (asm::add_imm_32(S1, S0, 0), Some(("S1", sx(0x8000_0000)))),
+        (asm::ret(), None),
+    ]
+}
+
+#[test]
+fn test_ext_via_ct_print_full() {
+    record_straight_line(
+        "test_ext_via_ct_print_full",
+        "ext_test",
+        &ext_program_32(),
+        InstructionSetKind::Latest32,
+    );
+    record_straight_line(
+        "test_ext_via_ct_print_full",
+        "ext_test_64",
+        &ext_program_64(),
+        InstructionSetKind::Latest64,
+    );
+}
+
+fn set_less_than_exact_program() -> Vec<(Instruction, Expect)> {
+    // A0 = 0xFFFF_FFFF is -1 signed and 4G - 1 unsigned; A1 = 1. Each
+    // destination is first set to 7, so a 0 result is a write.
+    let neg = 0xFFFF_FFFFu32;
+    let mut p = vec![
+        (asm::load_imm(A0, neg), Some(("arg0", u(neg)))),
+        (asm::load_imm(A1, 1), Some(("arg1", 1))),
+    ];
+    let cases: [(Instruction, &'static str, i64); 8] = [
+        (asm::set_less_than_signed(S0, A0, A1), "S0", 1),
+        (asm::set_less_than_unsigned(S0, A0, A1), "S0", 0),
+        (asm::set_less_than_signed(S0, A1, A0), "S0", 0),
+        (asm::set_less_than_unsigned(S0, A1, A0), "S0", 1),
+        (asm::set_less_than_signed_imm(S0, A0, 1), "S0", 1),
+        (asm::set_less_than_unsigned_imm(S0, A0, 1), "S0", 0),
+        (asm::set_less_than_signed_imm(S0, A1, neg), "S0", 0),
+        (asm::set_less_than_unsigned_imm(S0, A1, neg), "S0", 1),
+    ];
+    for (instruction, reg, value) in cases {
+        p.push((asm::load_imm(S0, 7), Some(("S0", 7))));
+        p.push((instruction, Some((reg, value))));
+    }
+    p.push((asm::ret(), None));
+    p
+}
+
+#[test]
+fn test_set_less_than_via_ct_print_full() {
+    record_straight_line(
+        "test_set_less_than_via_ct_print_full",
+        "set_less_than_test",
+        &set_less_than_exact_program(),
+        InstructionSetKind::Latest32,
+    );
+}
+
+/// The RW segment's address in the blobs `build_blob_with_isa` builds.
+fn rw_data_address() -> u32 {
+    polkavm_common::abi::MemoryMapBuilder::new(polkavm_common::abi::VM_MIN_PAGE_SIZE)
+        .ro_data_size(0)
+        .rw_data_size(64)
+        .stack_size(4096)
+        .build()
+        .expect("memory map")
+        .rw_data_address()
+}
+
+fn memory_load_store_widths_program() -> Vec<(Instruction, Expect)> {
+    // Every width's top bit is set, so a signed load differs from the
+    // unsigned one.
+    let v: u64 = 0x8877_6655_F433_A2B1;
+    let rw = rw_data_address();
+    vec![
+        (asm::load_imm64(A0, v), Some(("arg0", q(v)))),
+        // Direct (absolute address) stores and loads, one slot per width.
+        (asm::store_u8(A0, rw), None),
+        (asm::load_u8(S0, rw), Some(("S0", 0xB1))),
+        (asm::load_i8(S0, rw), Some(("S0", i64::from(0xB1u8 as i8)))),
+        (asm::store_u16(A0, rw + 8), None),
+        (asm::load_u16(S1, rw + 8), Some(("S1", 0xA2B1))),
+        (
+            asm::load_i16(S1, rw + 8),
+            Some(("S1", i64::from(0xA2B1u16 as i16))),
+        ),
+        (asm::store_u32(A0, rw + 16), None),
+        (asm::load_u32(T0, rw + 16), Some(("T0", 0xF433_A2B1))),
+        (
+            asm::load_i32(T0, rw + 16),
+            Some(("T0", i64::from(0xF433_A2B1u32 as i32))),
+        ),
+        (asm::store_u64(A0, rw + 24), None),
+        (asm::load_u64(T1, rw + 24), Some(("T1", q(v)))),
+        // Indirect stores and loads through a base register.
+        (asm::load_imm(A1, rw), Some(("arg1", u(rw)))),
+        (asm::store_indirect_u64(A0, A1, 32), None),
+        (asm::load_indirect_u64(A2, A1, 32), Some(("arg2", q(v)))),
+        (
+            asm::load_indirect_u32(A3, A1, 32),
+            Some(("arg3", 0xF433_A2B1)),
+        ),
+        (
+            asm::load_indirect_i32(A3, A1, 32),
+            Some(("arg3", i64::from(0xF433_A2B1u32 as i32))),
+        ),
+        (asm::load_indirect_u16(A4, A1, 32), Some(("arg4", 0xA2B1))),
+        (
+            asm::load_indirect_i16(A4, A1, 32),
+            Some(("arg4", i64::from(0xA2B1u16 as i16))),
+        ),
+        (asm::load_indirect_u8(A5, A1, 32), Some(("arg5", 0xB1))),
+        (
+            asm::load_indirect_i8(A5, A1, 32),
+            Some(("arg5", i64::from(0xB1u8 as i8))),
+        ),
+        // A narrower store leaves the rest of the word: overwrite the low
+        // half-word of the stored u64 and read all 8 bytes back.
+        (asm::load_imm(T2, 0x1234), Some(("T2", 0x1234))),
+        (asm::store_indirect_u16(T2, A1, 32), None),
+        (
+            asm::load_indirect_u64(A2, A1, 32),
+            Some(("arg2", q((v & !0xFFFF) | 0x1234))),
+        ),
+        (asm::ret(), None),
+    ]
+}
+
+#[test]
+fn test_memory_load_store_widths_via_ct_print_full() {
+    record_straight_line(
+        "test_memory_load_store_widths_via_ct_print_full",
+        "memory_load_store_test",
+        &memory_load_store_widths_program(),
+        InstructionSetKind::Latest64,
+    );
+}
+
+fn move_reg_and_load_imm_program_64() -> Vec<(Instruction, Expect)> {
+    vec![
+        // load_imm sign-extends its 32-bit immediate on the 64-bit ISA.
+        (asm::load_imm(A0, 0x7FFF_FFFF), Some(("arg0", 0x7FFF_FFFF))),
+        (
+            asm::load_imm(A1, 0x8000_0000),
+            Some(("arg1", i64::from(i32::MIN))),
+        ),
+        (asm::load_imm(A2, 0xFFFF_FFFF), Some(("arg2", -1))),
+        (asm::load_imm(A3, 0), Some(("arg3", 0))),
+        // load_imm64 takes all 64 bits.
+        (
+            asm::load_imm64(A4, i64::MAX as u64),
+            Some(("arg4", i64::MAX)),
+        ),
+        (
+            asm::load_imm64(A5, i64::MIN as u64),
+            Some(("arg5", i64::MIN)),
+        ),
+        (
+            asm::load_imm64(S0, 0x0000_0000_8000_0000),
+            Some(("S0", 0x8000_0000)),
+        ),
+        (
+            asm::load_imm64(S1, 0x0000_0001_0000_0000),
+            Some(("S1", 0x1_0000_0000)),
+        ),
+        // move_reg copies all 64 bits.
+        (asm::move_reg(T0, A5), Some(("T0", i64::MIN))),
+        (asm::move_reg(T1, A4), Some(("T1", i64::MAX))),
+        (asm::move_reg(T2, A1), Some(("T2", i64::from(i32::MIN)))),
+        (asm::move_reg(A4, A3), Some(("arg4", 0))),
+        (asm::move_reg(A3, S1), Some(("arg3", 0x1_0000_0000))),
+        (asm::ret(), None),
+    ]
+}
+
+fn move_reg_and_load_imm_program_32() -> Vec<(Instruction, Expect)> {
+    vec![
+        (asm::load_imm(A0, 0x7FFF_FFFF), Some(("arg0", 0x7FFF_FFFF))),
+        (asm::load_imm(A1, 0x8000_0000), Some(("arg1", 0x8000_0000))),
+        (
+            asm::load_imm(A2, 0xFFFF_FFFF),
+            Some(("arg2", u(0xFFFF_FFFF))),
+        ),
+        (asm::move_reg(S0, A1), Some(("S0", 0x8000_0000))),
+        (asm::move_reg(S1, A2), Some(("S1", u(0xFFFF_FFFF)))),
+        (asm::move_reg(A2, A0), Some(("arg2", 0x7FFF_FFFF))),
+        (asm::ret(), None),
+    ]
+}
+
+#[test]
+fn test_move_reg_and_load_imm_via_ct_print_full() {
+    record_straight_line(
+        "test_move_reg_and_load_imm_via_ct_print_full",
+        "move_reg_and_load_imm_test",
+        &move_reg_and_load_imm_program_64(),
+        InstructionSetKind::Latest64,
+    );
+    record_straight_line(
+        "test_move_reg_and_load_imm_via_ct_print_full",
+        "move_reg_and_load_imm_test_32",
+        &move_reg_and_load_imm_program_32(),
+        InstructionSetKind::Latest32,
+    );
 }
