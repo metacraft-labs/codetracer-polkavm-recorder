@@ -1351,6 +1351,214 @@ fn branch_family_program() -> Vec<Instruction> {
     ]
 }
 
+/// The code offset of each of the first `count` instructions in `blob`. A
+/// step's line in a blob without debug info is its instruction's offset
+/// plus one.
+fn instruction_offsets(blob: &[u8], count: usize) -> Vec<i64> {
+    let parsed = polkavm_common::program::ProgramBlob::parse(blob.to_vec().into())
+        .expect("parse the fixture blob");
+    let offsets: Vec<i64> = parsed
+        .instructions()
+        .take(count)
+        .map(|i| i64::from(i.offset.0))
+        .collect();
+    assert_eq!(offsets.len(), count, "the blob holds every instruction");
+    offsets
+}
+
+// branch_arms_test: every conditional branch PolkaVM has, once taken and
+// once not taken. Case k is three basic blocks:
+//
+//   3k     load_imm A0, a; load_imm A1, b; branch(A0, A1 or b) -> 3k + 2
+//   3k+1   not taken: load_imm S0, 1000 + k; jump 3k + 3
+//   3k+2   taken:     load_imm S0, 2000 + k; jump 3k + 3
+//
+// and the block after the last case returns. Whether a case's branch is
+// taken comes from Rust's own comparison of the operands, not from
+// PolkaVM. Where signed and unsigned order disagree, the operands are 1
+// and -1, so a branch that compared with the wrong signedness takes the
+// wrong arm.
+#[derive(Debug, Clone, Copy)]
+enum BranchKind {
+    Eq,
+    NotEq,
+    LessUnsigned,
+    LessSigned,
+    GreaterOrEqualUnsigned,
+    GreaterOrEqualSigned,
+    EqImm,
+    NotEqImm,
+    LessUnsignedImm,
+    LessSignedImm,
+    GreaterOrEqualUnsignedImm,
+    GreaterOrEqualSignedImm,
+    LessOrEqualUnsignedImm,
+    LessOrEqualSignedImm,
+    GreaterUnsignedImm,
+    GreaterSignedImm,
+}
+
+const BRANCH_KINDS: [BranchKind; 16] = [
+    BranchKind::Eq,
+    BranchKind::NotEq,
+    BranchKind::LessUnsigned,
+    BranchKind::LessSigned,
+    BranchKind::GreaterOrEqualUnsigned,
+    BranchKind::GreaterOrEqualSigned,
+    BranchKind::EqImm,
+    BranchKind::NotEqImm,
+    BranchKind::LessUnsignedImm,
+    BranchKind::LessSignedImm,
+    BranchKind::GreaterOrEqualUnsignedImm,
+    BranchKind::GreaterOrEqualSignedImm,
+    BranchKind::LessOrEqualUnsignedImm,
+    BranchKind::LessOrEqualSignedImm,
+    BranchKind::GreaterUnsignedImm,
+    BranchKind::GreaterSignedImm,
+];
+
+impl BranchKind {
+    /// The branch comparing A0 with A1 (or, for an `_imm` form, with `b`).
+    fn instruction(self, b: u32, target: u32) -> Instruction {
+        use BranchKind::*;
+        match self {
+            Eq => asm::branch_eq(A0, A1, target),
+            NotEq => asm::branch_not_eq(A0, A1, target),
+            LessUnsigned => asm::branch_less_unsigned(A0, A1, target),
+            LessSigned => asm::branch_less_signed(A0, A1, target),
+            GreaterOrEqualUnsigned => asm::branch_greater_or_equal_unsigned(A0, A1, target),
+            GreaterOrEqualSigned => asm::branch_greater_or_equal_signed(A0, A1, target),
+            EqImm => asm::branch_eq_imm(A0, b, target),
+            NotEqImm => asm::branch_not_eq_imm(A0, b, target),
+            LessUnsignedImm => asm::branch_less_unsigned_imm(A0, b, target),
+            LessSignedImm => asm::branch_less_signed_imm(A0, b, target),
+            GreaterOrEqualUnsignedImm => asm::branch_greater_or_equal_unsigned_imm(A0, b, target),
+            GreaterOrEqualSignedImm => asm::branch_greater_or_equal_signed_imm(A0, b, target),
+            LessOrEqualUnsignedImm => asm::branch_less_or_equal_unsigned_imm(A0, b, target),
+            LessOrEqualSignedImm => asm::branch_less_or_equal_signed_imm(A0, b, target),
+            GreaterUnsignedImm => asm::branch_greater_unsigned_imm(A0, b, target),
+            GreaterSignedImm => asm::branch_greater_signed_imm(A0, b, target),
+        }
+    }
+
+    /// Whether the branch is taken for A0 = `a` and comparand `b`.
+    fn taken(self, a: u32, b: u32) -> bool {
+        use BranchKind::*;
+        let (sa, sb) = (a as i32, b as i32);
+        match self {
+            Eq | EqImm => a == b,
+            NotEq | NotEqImm => a != b,
+            LessUnsigned | LessUnsignedImm => a < b,
+            LessSigned | LessSignedImm => sa < sb,
+            GreaterOrEqualUnsigned | GreaterOrEqualUnsignedImm => a >= b,
+            GreaterOrEqualSigned | GreaterOrEqualSignedImm => sa >= sb,
+            LessOrEqualUnsignedImm => a <= b,
+            LessOrEqualSignedImm => sa <= sb,
+            GreaterUnsignedImm => a > b,
+            GreaterSignedImm => sa > sb,
+        }
+    }
+}
+
+/// Each branch kind twice: with operands that take it, then with
+/// operands that do not.
+fn branch_arm_cases() -> Vec<(BranchKind, u32, u32, bool)> {
+    const MINUS_ONE: u32 = u32::MAX;
+    let pool = [(1, MINUS_ONE), (MINUS_ONE, 1), (7, 7), (7, 8)];
+    let mut cases = Vec::new();
+    for kind in BRANCH_KINDS {
+        for want in [true, false] {
+            let &(a, b) = pool
+                .iter()
+                .find(|&&(a, b)| kind.taken(a, b) == want)
+                .unwrap_or_else(|| panic!("operands that make {kind:?} taken={want}"));
+            cases.push((kind, a, b, want));
+        }
+    }
+    cases
+}
+
+fn branch_arms_program(cases: &[(BranchKind, u32, u32, bool)]) -> Vec<Instruction> {
+    let mut code = Vec::new();
+    for (k, &(kind, a, b, _)) in cases.iter().enumerate() {
+        let k = k as u32;
+        let next = 3 * k + 3;
+        code.extend([
+            asm::load_imm(A0, a),
+            asm::load_imm(A1, b),
+            kind.instruction(b, 3 * k + 2),
+            asm::load_imm(S0, 1000 + k),
+            asm::jump(next),
+            asm::load_imm(S0, 2000 + k),
+            asm::jump(next),
+        ]);
+    }
+    code.push(asm::ret());
+    code
+}
+
+/// Record `branch_arms_test` and assert, for every case, the exact
+/// instructions it ran (as step lines) and the arm's marker in S0.
+fn assert_branch_arms() {
+    let cases = branch_arm_cases();
+    let code = branch_arms_program(&cases);
+    let blob = build_blob_with_isa(&code, InstructionSetKind::Latest32);
+    let offsets = instruction_offsets(&blob, code.len());
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_branch_family_via_ct_print_full",
+        "branch_arms_test",
+        &blob,
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+
+    // The instructions each case runs: its three setup-and-branch
+    // instructions, then the two of the arm the branch picks.
+    let mut ran = Vec::new();
+    for (k, &(_, _, _, taken)) in cases.iter().enumerate() {
+        ran.extend([7 * k, 7 * k + 1, 7 * k + 2]);
+        ran.extend(if taken {
+            [7 * k + 5, 7 * k + 6]
+        } else {
+            [7 * k + 3, 7 * k + 4]
+        });
+    }
+    ran.push(7 * cases.len());
+    let want_lines: Vec<i64> = ran.iter().map(|&i| offsets[i] + 1).collect();
+
+    let steps = step_snapshots(&doc);
+    let lines: Vec<i64> = steps.iter().map(|s| s.line).collect();
+    assert_eq!(
+        lines, want_lines,
+        "step lines: each branch takes exactly the arm Rust's comparison picks"
+    );
+    assert!(
+        steps.iter().all(|s| s.function == "main"),
+        "no branch is a call"
+    );
+    // The marker of the arm a case ran is in S0 at the next case's first
+    // step (and, for the last case, at the final ret).
+    for (k, &(kind, a, b, taken)) in cases.iter().enumerate() {
+        let next_case_step = &steps[5 * (k + 1)];
+        let marker = if taken { 2000 } else { 1000 } + k as i64;
+        assert_eq!(
+            next_case_step.regs["S0"], marker,
+            "case {k}: {kind:?}(A0={a:#x}, {b:#x}) taken={taken}"
+        );
+        assert_eq!(
+            steps[5 * k + 2].regs["arg0"],
+            i64::from(a),
+            "case {k}: A0 at the branch"
+        );
+    }
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec!["<toplevel>", "main"],
+        "a conditional branch is not a call"
+    );
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+}
+
 #[test]
 fn test_branch_family_via_ct_print_full() {
     let (doc, source_path) = record_and_dump_full(
@@ -1459,6 +1667,9 @@ fn test_branch_family_via_ct_print_full() {
             "post-setup args Sequence must be [10, 20, 0, 0, 0, 0]; got {seq:?}"
         );
     }
+
+    // The taken and not-taken arm of every branch kind.
+    assert_branch_arms();
 }
 
 // ===========================================================================
@@ -1781,6 +1992,101 @@ fn stack_frame_program() -> Vec<Instruction> {
     ]
 }
 
+// framed_call_test: the calling-convention pattern compiled code uses.
+// main allocates a 16-byte frame, saves RA and S0 in it, calls a
+// subroutine that clobbers S0, then restores RA and S0 from the frame,
+// frees it and returns to the host.
+//
+//   BB0  load_imm S0, 0x5A5A; add_imm_32 SP, SP, -16;
+//        store_indirect_u32 RA, SP, 12; store_indirect_u32 S0, SP, 8;
+//        load_imm_and_jump RA, jt[0], BB1             call BB1
+//   BB1  load_imm S0, 0xBAD; load_imm A0, 42; ret     the callee
+//   BB2  (jt[0]) load_indirect_i32 RA, SP, 12; load_indirect_i32 S0, SP, 8;
+//        add_imm_32 SP, SP, 16; ret                   epilogue
+fn framed_call_program() -> (Vec<Instruction>, Vec<u32>) {
+    let code = vec![
+        asm::load_imm(S0, 0x5A5A),
+        asm::add_imm_32(SP, SP, (-16i32) as u32),
+        asm::store_indirect_u32(RA, SP, 12),
+        asm::store_indirect_u32(S0, SP, 8),
+        asm::load_imm_and_jump(RA, jump_table_address(0), 1),
+        asm::load_imm(S0, 0xBAD),
+        asm::load_imm(A0, 42),
+        asm::ret(),
+        asm::load_indirect_i32(RA, SP, 12),
+        asm::load_indirect_i32(S0, SP, 8),
+        asm::add_imm_32(SP, SP, 16),
+        asm::ret(),
+    ];
+    (code, vec![2])
+}
+
+/// Record `framed_call_test` and assert SP at every step, the saved
+/// registers' round trip through the frame, and the call frames.
+fn assert_framed_call() {
+    let (code, jump_table) = framed_call_program();
+    let blob = build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32);
+    let offsets = instruction_offsets(&blob, code.len());
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_stack_frame_via_ct_print_full",
+        "framed_call_test",
+        &blob,
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+
+    let steps = step_snapshots(&doc);
+    let lines: Vec<i64> = steps.iter().map(|s| s.line).collect();
+    let want_lines: Vec<i64> = offsets.iter().map(|o| o + 1).collect();
+    assert_eq!(lines, want_lines, "each instruction runs once, in order");
+
+    // SP before each instruction: the frame is live from the store of RA
+    // to the add that frees it.
+    let sp0 = steps[0].regs["SP"];
+    let sp: Vec<i64> = steps.iter().map(|s| s.regs["SP"]).collect();
+    let mut want_sp = vec![sp0; 2];
+    want_sp.extend([sp0 - 16; 9]);
+    want_sp.push(sp0);
+    assert_eq!(sp, want_sp, "SP per step: prologue -16, epilogue +16");
+    assert_eq!(steps[11].regs["SP"], sp0, "the frame is freed: SP is back");
+
+    let callee = format!("fn_at_pc_{}", offsets[5]);
+    let functions: Vec<&str> = steps.iter().map(|s| s.function.as_str()).collect();
+    let mut want_functions = vec!["main"; 5];
+    want_functions.extend([callee.as_str(); 3]);
+    want_functions.extend(["main"; 4]);
+    assert_eq!(functions, want_functions, "steps 5..8 run in the callee");
+
+    let return_to_host = i64::from(RETURN_TO_HOST);
+    assert_eq!(steps[2].regs["RA"], return_to_host, "RA before the call");
+    assert_eq!(
+        steps[5].regs["RA"],
+        i64::from(jump_table_address(0)),
+        "the call links its return address"
+    );
+    assert_eq!(steps[8].regs["S0"], 0xBAD, "the callee clobbered S0");
+    assert_eq!(steps[8].regs["arg0"], 42, "the callee's result");
+    assert_eq!(
+        steps[11].regs["RA"], return_to_host,
+        "RA restored from the frame"
+    );
+    assert_eq!(steps[11].regs["S0"], 0x5A5A, "S0 restored from the frame");
+
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec!["<toplevel>", "main", callee.as_str()],
+        "calls: <toplevel>, main, the subroutine"
+    );
+    let exits = doc["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "call_exit")
+        .count();
+    assert_eq!(exits, 3, "the subroutine, main and <toplevel> each exit");
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+}
+
 #[test]
 fn test_stack_frame_via_ct_print_full() {
     let (doc, source_path) = record_and_dump_full(
@@ -1855,6 +2161,9 @@ fn test_stack_frame_via_ct_print_full() {
         a0.contains(&0xCAFE),
         "arg0 should snapshot 0xCAFE; got {a0:?}"
     );
+
+    // A frame around an in-program call, saving and restoring RA and S0.
+    assert_framed_call();
 }
 
 // ===========================================================================
