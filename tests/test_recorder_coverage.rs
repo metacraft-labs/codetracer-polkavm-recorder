@@ -3132,9 +3132,10 @@ fn test_sbrk_out_of_bounds_via_ct_print_full() {
         text.starts_with("step="),
         "segfault io event content should start with `step=`; got {text:?}"
     );
-    // The Trap-arm-with-memory-access path emits the canonical
-    // segfault metadata schema: op=, page_address=, page_size=,
-    // write_protected=.  The op for our fixture is `load_u8`, the
+    // The Trap-arm-with-memory-access path emits the segfault metadata
+    // schema: op=, address=, access_size=, write_protected=. (The
+    // dynamic-paging Segfault arm reports PolkaVM's page_address= and
+    // page_size= instead.)  The op for our fixture is `load_u8`, the
     // address is the literal absolute load target 0x4000_0000, and
     // the access size is 1 byte.  write_protected is always false
     // for this synthesised path (we cannot detect that without
@@ -3144,13 +3145,13 @@ fn test_sbrk_out_of_bounds_via_ct_print_full() {
         "segfault io event content should identify the load_u8 op; got {text:?}"
     );
     assert!(
-        text.contains("page_address=0x40000000"),
+        text.contains("address=0x40000000") && !text.contains("page_address="),
         "segfault io event content should carry the literal target address \
-         page_address=0x40000000; got {text:?}"
+         address=0x40000000; got {text:?}"
     );
     assert!(
-        text.contains("page_size=1"),
-        "segfault io event content should carry the access size page_size=1; \
+        text.contains("access_size=1") && !text.contains("page_size="),
+        "segfault io event content should carry the access size access_size=1; \
          got {text:?}"
     );
     assert!(
@@ -4991,7 +4992,10 @@ fn test_divide_by_zero_emits_io_error() {
     let division_pc = polkavm_common::program::ProgramCounter(offsets[4] as u32);
     assert_eq!(
         text,
-        format!("step=5 pc={:?} divisor_reg=A2", Some(division_pc)),
+        format!(
+            "step=5 pc={:?} divisor_reg=A2 trapped=false result=0xffffffff",
+            Some(division_pc)
+        ),
         "the event names the fifth step, the division's pc and the zero divisor register"
     );
     let steps = step_snapshots(&doc);
@@ -5011,6 +5015,88 @@ fn test_divide_by_zero_emits_io_error() {
         i64::from(u32::MAX),
         "execution continues with the RISC-V quotient u32::MAX"
     );
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+
+    // Every division form by zero: its defined result, in the register
+    // and in the event.
+    assert_division_by_zero_results();
+}
+
+// division_by_zero_results_test: on the 64-bit ISA, a division and a
+// remainder by zero at each width. RISC-V's M extension, which PolkaVM
+// follows, defines them: a quotient of all ones and a remainder equal to
+// the dividend. Execution continues; each event says so and gives the
+// result at the operation's width.
+fn division_by_zero_results_program() -> Vec<Instruction> {
+    vec![
+        asm::load_imm(A1, 10),
+        asm::load_imm(A2, 0),
+        asm::div_unsigned_32(A3, A1, A2),
+        asm::rem_unsigned_32(A4, A1, A2),
+        asm::div_signed_64(A5, A1, A2),
+        asm::rem_signed_64(S0, A1, A2),
+        asm::load_imm(A1, (-10i32) as u32),
+        asm::rem_signed_32(S1, A1, A2),
+        asm::ret(),
+    ]
+}
+
+fn assert_division_by_zero_results() {
+    let code = division_by_zero_results_program();
+    let blob = build_blob_with_isa(&code, InstructionSetKind::Latest64);
+    let offsets = instruction_offsets(&blob, code.len());
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_divide_by_zero_emits_io_error",
+        "division_by_zero_results_test",
+        &blob,
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+    let steps = step_snapshots(&doc);
+    assert_eq!(steps.len(), code.len(), "one step per instruction");
+
+    // (instruction index, its result at the operation's width)
+    let divisions: [(usize, &str); 5] = [
+        (2, "0xffffffff"),
+        (3, "0xa"),
+        (4, "0xffffffffffffffff"),
+        (5, "0xa"),
+        (7, "0xfffffff6"),
+    ];
+    let texts: Vec<String> = divisions
+        .iter()
+        .map(|(i, result)| {
+            let pc = polkavm_common::program::ProgramCounter(offsets[*i] as u32);
+            format!(
+                "step={} pc={:?} divisor_reg=A2 trapped=false result={result}",
+                i + 1,
+                Some(pc)
+            )
+        })
+        .collect();
+    let want: Vec<(i64, &str, &str)> = divisions
+        .iter()
+        .zip(&texts)
+        .map(|((i, _), text)| (steps[*i].index, "polkavm_divide_by_zero", text.as_str()))
+        .collect();
+    let got: Vec<(i64, &str, &str)> = io_events(&doc)
+        .iter()
+        .map(|e| {
+            (
+                e["step_id"].as_i64().expect("step_id"),
+                e["metadata"].as_str().unwrap_or(""),
+                e["text"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(got, want, "one error per division by zero, with its result");
+    // The registers hold the same results; a 32-bit result is
+    // sign-extended into its 64-bit register.
+    assert_eq!(steps[3].regs["arg3"], -1, "divu_32 by zero: all ones");
+    assert_eq!(steps[4].regs["arg4"], 10, "remu_32 by zero: the dividend");
+    assert_eq!(steps[5].regs["arg5"], -1, "div_64 by zero: all ones");
+    assert_eq!(steps[6].regs["S0"], 10, "rem_64 by zero: the dividend");
+    assert_eq!(steps[8].regs["S1"], -10, "rem_32 by zero: the dividend");
     assert_eq!(writer, BALANCED, "no Return without a matching Call");
 }
 
@@ -5067,7 +5153,12 @@ fn assert_misaligned_forms() {
         .collect();
     let texts: Vec<String> = misaligned
         .iter()
-        .map(|(i, op, addr, size)| format!("step={} op={op} addr={addr:#x} size={size}", i + 1))
+        .map(|(i, op, addr, size)| {
+            format!(
+                "step={} op={op} addr={addr:#x} size={size} trapped=false",
+                i + 1
+            )
+        })
         .collect();
     let want: Vec<(i64, &str, &str)> = misaligned
         .iter()
@@ -5118,7 +5209,7 @@ fn test_misaligned_access_emits_io_error() {
     let event = single_error_event(&doc, "polkavm_misaligned_access");
     assert_eq!(
         event["text"].as_str(),
-        Some(format!("step=3 op=load_indirect_u32 addr={addr:#x} size=4").as_str()),
+        Some(format!("step=3 op=load_indirect_u32 addr={addr:#x} size=4 trapped=false").as_str()),
         "the event names the load, its 32-bit address and its width"
     );
     assert_eq!(
@@ -5196,7 +5287,7 @@ fn test_sbrk_out_of_bounds_emits_io_error() {
     assert!(
         text.starts_with("step=8 pc=")
             && text.ends_with(&format!(
-                " op=load_indirect_u8 page_address={mapped_end:#x} page_size=1 write_protected=false"
+                " op=load_indirect_u8 address={mapped_end:#x} access_size=1 write_protected=false"
             )),
         "the event names the load and the offending address; got {text:?}"
     );

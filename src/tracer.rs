@@ -313,13 +313,10 @@ impl PolkaVmTracer {
         let engine_config = Config::from_env()
             .map_err(|e| eyre!("failed to parse PolkaVM config from environment: {e}"))?;
 
-        // Optional opt-in dynamic paging: a thread-local override
-        // (set by tests via `set_thread_local_dynamic_paging`) toggles
-        // on PolkaVM's dynamic paging.  When enabled, out-of-bounds
-        // memory accesses surface as `InterruptKind::Segfault` with the
-        // offending page address; when disabled (the default), they
-        // collapse onto the generic `Trap` arm.  Tests that exercise
-        // the dedicated segfault taxonomy enable it here.
+        // Dynamic paging stays off, the memory model pallet-revive runs
+        // contracts under: an out-of-bounds access is then a `Trap`
+        // (reported as `polkavm_segfault` by the Trap arm), never an
+        // `InterruptKind::Segfault`.
         let engine = Engine::new(&engine_config)
             .map_err(|e| eyre!("failed to create PolkaVM engine: {e}"))?;
 
@@ -1218,8 +1215,8 @@ impl PolkaVmTracer {
                             "polkavm_segfault",
                             &format!(
                                 "step={step_count} pc={trap_pc:?} op={op_name} \
-                                 page_address={effective_addr:#x} \
-                                 page_size={access_size} write_protected=false"
+                                 address={effective_addr:#x} \
+                                 access_size={access_size} write_protected=false"
                             ),
                         );
                     } else {
@@ -1478,12 +1475,11 @@ impl PolkaVmTracer {
                     // than dropping it silently (mirrors Cairo 1.50
                     // CairoPanic and Fuel 1.53 Panic/Revert routing).
                     //
-                    // The metadata content carries the offending page
-                    // address and page size, which the M12 segfault
-                    // fixture (`tests/test_recorder_coverage.rs::
-                    //  test_sbrk_out_of_bounds_via_ct_print_full`) pins
-                    // strictly so a future regression that drops the
-                    // segfault details surfaces immediately.
+                    // Reachable only with dynamic paging, which the
+                    // recorder leaves off, as pallet-revive does: under
+                    // static paging an out-of-bounds access is a `Trap`,
+                    // reported below as `polkavm_segfault` too. The
+                    // payload carries the page PolkaVM reports.
                     TraceWriter::register_special_event(
                         &mut *self.writer,
                         EventLogKind::Error,
@@ -1550,50 +1546,35 @@ impl PolkaVmTracer {
             FrameTransition::None => {}
         }
 
-        match step.instruction {
-            // Divide-by-zero detection.
-            //
-            // PolkaVM follows RISC-V semantics for div/rem:
-            // division by zero does NOT trap — it returns
-            // u32::MAX (unsigned) or -1 (signed); modulo
-            // by zero returns the dividend.  See
-            // `polkavm-common/src/operation.rs::divu/div/
-            //  remu/rem`.
-            //
-            // To surface the distinct error taxonomy
-            // requested by M12 the recorder inspects the
-            // divisor register *before* the instruction
-            // executes and emits a `polkavm_divide_by_zero`
-            // EventLogKind::Error special event when it is
-            // zero.  Execution continues with the RISC-V
-            // sentinel result so the rest of the trace
-            // remains intact; the event surfaces in
-            // ct-print --full as a single Error io entry.
-            Instruction::div_unsigned_32(_d, _s1, s2)
-            | Instruction::div_unsigned_64(_d, _s1, s2)
-            | Instruction::div_signed_32(_d, _s1, s2)
-            | Instruction::div_signed_64(_d, _s1, s2)
-            | Instruction::rem_unsigned_32(_d, _s1, s2)
-            | Instruction::rem_unsigned_64(_d, _s1, s2)
-            | Instruction::rem_signed_32(_d, _s1, s2)
-            | Instruction::rem_signed_64(_d, _s1, s2) => {
-                let divisor_reg = s2.get();
-                if step.reg(divisor_reg) == 0 {
-                    TraceWriter::register_special_event(
-                        &mut *self.writer,
-                        EventLogKind::Error,
-                        "polkavm_divide_by_zero",
-                        &format!(
-                            "step={} pc={:?} divisor_reg={:?}",
-                            step.step_count,
-                            Some(step.pc),
-                            divisor_reg,
-                        ),
-                    );
-                }
-            }
-
-            _ => {}
+        // Divide-by-zero detection.
+        //
+        // PolkaVM follows RISC-V's M extension, which defines division by
+        // zero: the quotient is all ones (u32::MAX / -1 at 32 bits) and
+        // the remainder is the dividend. Nothing traps, but in compiled
+        // code it is almost always a bug, so the trace raises a
+        // `polkavm_divide_by_zero` Error event (from the divisor before
+        // the instruction runs) saying execution continued, with the
+        // defined result at the operation's width.
+        if let Some((dividend, divisor, remainder, wide)) = division_operands(step.instruction)
+            && step.reg(divisor) == 0
+        {
+            let mask = if wide { u64::MAX } else { u64::from(u32::MAX) };
+            let result = if remainder {
+                step.reg(dividend) & mask
+            } else {
+                mask
+            };
+            TraceWriter::register_special_event(
+                &mut *self.writer,
+                EventLogKind::Error,
+                "polkavm_divide_by_zero",
+                &format!(
+                    "step={} pc={:?} divisor_reg={:?} trapped=false result={result:#x}",
+                    step.step_count,
+                    Some(step.pc),
+                    divisor,
+                ),
+            );
         }
 
         // Misaligned-access detection.
@@ -1615,7 +1596,7 @@ impl PolkaVmTracer {
                 EventLogKind::Error,
                 "polkavm_misaligned_access",
                 &format!(
-                    "step={} op={op_name} addr={addr:#x} size={size}",
+                    "step={} op={op_name} addr={addr:#x} size={size} trapped=false",
                     step.step_count
                 ),
             );
@@ -1776,6 +1757,20 @@ fn register_path_with_table(
             err,
         );
     }
+}
+
+/// The dividend and divisor registers of a division or remainder, whether
+/// it is a remainder, and whether it works on 64 bits.
+fn division_operands(instruction: Instruction) -> Option<(Reg, Reg, bool, bool)> {
+    use Instruction::*;
+    let (s1, s2, remainder, wide) = match instruction {
+        div_unsigned_32(_, s1, s2) | div_signed_32(_, s1, s2) => (s1, s2, false, false),
+        div_unsigned_64(_, s1, s2) | div_signed_64(_, s1, s2) => (s1, s2, false, true),
+        rem_unsigned_32(_, s1, s2) | rem_signed_32(_, s1, s2) => (s1, s2, true, false),
+        rem_unsigned_64(_, s1, s2) | rem_signed_64(_, s1, s2) => (s1, s2, true, true),
+        _ => return None,
+    };
+    Some((s1.get(), s2.get(), remainder, wide))
 }
 
 /// If `instruction` is a memory load/store, return the operation name,
