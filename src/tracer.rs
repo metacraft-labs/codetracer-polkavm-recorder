@@ -1077,6 +1077,13 @@ impl PolkaVmTracer {
                             "unhandled_host_function",
                             &format!("name={display_name} index={index}"),
                         );
+                        // Close the frames still open, as the Trap, Segfault and
+                        // NotEnoughGas arms do.
+                        while let Some(popped) = frames.pop() {
+                            if popped.emitted_call {
+                                TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+                            }
+                        }
                         break;
                     }
                 }
