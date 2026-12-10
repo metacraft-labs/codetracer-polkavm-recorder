@@ -25,7 +25,7 @@
 //!
 //! Where the recorder's current behaviour deviates from what the spec
 //! ideally wants (e.g. no memory decoding into structured values), the
-//! deviation is documented inline as `RECORDER BUG: ...`.
+//! deviation is documented inline as `RECORDER BUG; ...`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -858,8 +858,7 @@ fn test_in_program_nested_subroutines_emit_call_events() {
     assert!(
         calls >= 3,
         "expected >=3 call_entry events for a 3-deep in-program call \
-         chain; got {calls} — this is the recorder bug this ignored \
-         test pins."
+         chain; got {calls}"
     );
 }
 
@@ -5035,6 +5034,8 @@ fn division_by_zero_results_program() -> Vec<Instruction> {
         // divides by zero there.
         asm::load_imm64(A2, 1 << 32),
         asm::div_unsigned_32(T0, A1, A2),
+        // A 64-bit division still reads the whole register: no error.
+        asm::div_unsigned_64(T1, A1, A2),
         asm::ret(),
     ]
 }
@@ -5099,6 +5100,10 @@ fn assert_division_by_zero_results() {
     assert_eq!(
         steps[10].regs["T0"], -1,
         "divu_32 by a divisor whose low 32 bits are zero: all ones"
+    );
+    assert_eq!(
+        steps[11].regs["T1"], 0xFFFF_FFFF,
+        "divu_64 by 1 << 32 is no division by zero"
     );
     assert_eq!(writer, BALANCED, "no Return without a matching Call");
 }

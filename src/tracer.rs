@@ -1300,9 +1300,7 @@ impl PolkaVmTracer {
                     //     `polkavm_trap` event (e.g. `trap` instruction
                     //     deliberately executed, invalid opcode).
                     //
-                    // The M12 sbrk-out-of-bounds fixture pins this
-                    // behaviour: `tests/test_recorder_coverage.rs::
-                    //  test_sbrk_out_of_bounds_via_ct_print_full`.
+                    // The sbrk out-of-bounds coverage fixture pins this behaviour.
                     let trap_pc = instance.program_counter();
                     let memory_access_info = trap_pc
                         .and_then(|pc| instruction_at_pc.get(&pc.0))
