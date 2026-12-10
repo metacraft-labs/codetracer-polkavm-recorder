@@ -34,7 +34,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use codetracer_trace_types::TraceLowLevelEvent;
 use polkavm_common::program::{Instruction, InstructionSetKind, Reg::*, asm};
 use polkavm_common::writer::ProgramBlobBuilder;
 
@@ -115,6 +114,7 @@ const RETURN_TO_HOST: u32 = 0xFFFF_0000;
 /// in the snapshot of step `n + 1`.
 #[derive(Debug, Clone)]
 struct StepSnapshot {
+    index: i64,
     line: i64,
     function: String,
     regs: std::collections::BTreeMap<String, i64>,
@@ -153,6 +153,7 @@ fn step_snapshots(doc: &serde_json::Value) -> Vec<StepSnapshot> {
             );
         }
         out.push(StepSnapshot {
+            index: ev["step_index"].as_i64().expect("step_index"),
             line: ev["line"].as_i64().expect("step line"),
             function: ev["function"].as_str().expect("step function").to_string(),
             regs,
@@ -249,13 +250,28 @@ fn record_and_dump_full_with_isa(
     (doc, path)
 }
 
-/// The raw `Call` and `Return` records of a trace, counted from the
-/// event stream the recorder wrote (not from ct-print's call tree, which
-/// reconstructs frames and so cannot show a surplus or missing Return).
+/// What the trace writer reported about the recorder's Returns.
+///
+/// The CTFS writer keeps Calls and Returns balanced on its own: it closes
+/// frames still open at `close`, and refuses a Return with no open frame,
+/// leaving only a `call stack underflow` notice in its thread-local
+/// `last_error`. So the recorded call tree cannot show a recorder that
+/// returns too often; this notice can. (A recorder that returns too
+/// seldom is covered by the shadow-call-stack unit tests in
+/// `src/tracer.rs`.)
 #[derive(Debug, PartialEq, Eq)]
-struct RawCallBalance {
-    calls: usize,
-    returns: usize,
+struct WriterReport {
+    unmatched_return: bool,
+}
+
+/// No Return the recorder wrote lacked a matching Call.
+const BALANCED: WriterReport = WriterReport {
+    unmatched_return: false,
+};
+
+unsafe extern "C" {
+    /// The Nim trace writer's reset of this thread's `last_error`.
+    fn trace_writer_clear_last_error();
 }
 
 /// Record an already-built blob, decode it with `ct-print --full
@@ -264,7 +280,7 @@ fn record_blob_and_dump_full(
     test_name: &str,
     blob_basename: &str,
     blob: &[u8],
-) -> (serde_json::Value, PathBuf, RawCallBalance) {
+) -> (serde_json::Value, PathBuf, WriterReport) {
     let ct_print = require_ct_print(test_name);
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -273,8 +289,15 @@ fn record_blob_and_dump_full(
 
     let out_dir = tmp.path().join("traces");
     std::fs::create_dir_all(&out_dir).unwrap();
+    // The writer's `last_error` is per thread and sticky: clear it, so
+    // what it holds after recording is this recording's.
+    unsafe { trace_writer_clear_last_error() };
     codetracer_polkavm_recorder::recorder::record(&blob_path, &out_dir)
         .expect("recorder::record should succeed");
+    let report = WriterReport {
+        unmatched_return: codetracer_trace_writer_nim::last_error()
+            .contains("call stack underflow"),
+    };
 
     let ct_files: Vec<_> = std::fs::read_dir(&out_dir)
         .expect("read out_dir")
@@ -302,23 +325,10 @@ fn record_blob_and_dump_full(
     let doc: serde_json::Value =
         serde_json::from_slice(&dump.stdout).expect("ct-print --full should emit valid JSON");
 
-    let raw = codetracer_trace_reader::ctfs_reader::read_trace_from_ctfs(&ct_files[0])
-        .expect("decode the raw event stream");
-    let balance = RawCallBalance {
-        calls: raw
-            .iter()
-            .filter(|e| matches!(e, TraceLowLevelEvent::Call(_)))
-            .count(),
-        returns: raw
-            .iter()
-            .filter(|e| matches!(e, TraceLowLevelEvent::Return(_)))
-            .count(),
-    };
-
     // Keep the temp dir alive until the JSON is parsed, then drop.
     let owned_path = blob_path.clone();
     drop(tmp);
-    (doc, owned_path, balance)
+    (doc, owned_path, report)
 }
 
 /// Assert `metadata.program` ends with the expected source filename.
@@ -3546,7 +3556,7 @@ fn indirect_call_dispatch_program() -> Vec<Instruction> {
 
 #[test]
 fn test_indirect_call_dispatch_pin() {
-    let (doc, source_path, balance) = record_blob_and_dump_full(
+    let (doc, source_path, writer) = record_blob_and_dump_full(
         "test_indirect_call_dispatch_pin",
         "indirect_call_dispatch_test",
         &build_blob_with_isa(
@@ -3594,14 +3604,7 @@ fn test_indirect_call_dispatch_pin() {
     );
 
     // The jump traps; the trap closes every open frame exactly once.
-    assert_eq!(
-        balance,
-        RawCallBalance {
-            calls: 3,
-            returns: 3
-        },
-        "every Call has exactly one Return"
-    );
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
     let exits = doc["events"]
         .as_array()
         .unwrap()
@@ -3665,7 +3668,7 @@ fn indirect_call_and_dispatch_program() -> (Vec<Instruction>, Vec<u32>) {
 #[test]
 fn test_indirect_call_dispatch_via_ct_print_full() {
     let (code, jump_table) = indirect_call_and_dispatch_program();
-    let (doc, source_path, balance) = record_blob_and_dump_full(
+    let (doc, source_path, writer) = record_blob_and_dump_full(
         "test_indirect_call_dispatch_via_ct_print_full",
         "indirect_call_dispatch_test",
         &build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32),
@@ -3728,15 +3731,7 @@ fn test_indirect_call_dispatch_via_ct_print_full() {
         "counts={}",
         doc["counts"]
     );
-    assert_eq!(
-        balance,
-        RawCallBalance {
-            calls: 4,
-            returns: 4
-        },
-        "every Call has exactly one Return: the subroutine's ret, the jump \
-         back to the host (closing the dispatch target and main) and <toplevel>"
-    );
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
     assert!(io_events(&doc).is_empty(), "no errors");
 
     // The work in each callee happened: A1 = 7 after the subroutine, A2 = 9
@@ -3790,7 +3785,7 @@ fn load_imm_and_jump_indirect_program() -> (Vec<Instruction>, Vec<u32>) {
 #[test]
 fn test_load_imm_and_jump_indirect_emits_call() {
     let (code, jump_table) = load_imm_and_jump_indirect_program();
-    let (doc, source_path, balance) = record_blob_and_dump_full(
+    let (doc, source_path, writer) = record_blob_and_dump_full(
         "test_load_imm_and_jump_indirect_emits_call",
         "load_imm_and_jump_indirect_test",
         &build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32),
@@ -3836,14 +3831,7 @@ fn test_load_imm_and_jump_indirect_emits_call() {
             "main is the caller"
         );
     }
-    assert_eq!(
-        balance,
-        RawCallBalance {
-            calls: 4,
-            returns: 4
-        },
-        "each call returns exactly once, then main and <toplevel>"
-    );
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
     assert!(io_events(&doc).is_empty(), "no errors");
     assert_eq!(steps[4].regs["arg1"], 1, "A1 after the first call");
     assert_eq!(steps[8].regs["arg1"], 2, "A1 after the second call");
@@ -4588,4 +4576,296 @@ fn test_move_reg_and_load_imm_test_via_ct_print_full() {
         "synthetic `args` Sequence must transition through the EXACT \
          per-step register-file snapshot capturing every move/load step"
     );
+}
+
+// ===========================================================================
+// Error paths: each surfaces as exactly one EventLogKind::Error io event
+// whose metadata tag names the failure, at the step that failed, and the
+// trace's Calls and Returns still balance.
+// ===========================================================================
+
+/// The single io event of a trace, asserted to be an Error tagged `tag`.
+fn single_error_event<'a>(doc: &'a serde_json::Value, tag: &str) -> &'a serde_json::Value {
+    let io = io_events(doc);
+    assert_eq!(io.len(), 1, "exactly one io event; got {io:?}");
+    assert_eq!(
+        doc["counts"]["io_events"].as_u64(),
+        Some(1),
+        "counts={}",
+        doc["counts"]
+    );
+    assert_eq!(
+        io[0]["io_kind"], "Error",
+        "the event is an Error: {}",
+        io[0]
+    );
+    assert_eq!(
+        io[0]["metadata"], tag,
+        "the event's tag names the failure: {}",
+        io[0]
+    );
+    io[0]
+}
+
+// divide_by_zero_test: `div_unsigned(A0, A1, A2)` with A2 = 0, after a
+// division by a non-zero divisor that must raise nothing. PolkaVM follows
+// RISC-V here and does not trap: the quotient is u32::MAX. The recorder
+// raises the error itself, before the instruction runs.
+fn divide_by_zero_emits_program() -> Vec<Instruction> {
+    vec![
+        asm::load_imm(A1, 10),
+        asm::load_imm(A3, 5),
+        asm::div_unsigned_32(A4, A1, A3),
+        asm::load_imm(A2, 0),
+        asm::div_unsigned_32(A0, A1, A2),
+        asm::ret(),
+    ]
+}
+
+#[test]
+fn test_divide_by_zero_emits_io_error() {
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_divide_by_zero_emits_io_error",
+        "divide_by_zero_test",
+        &build_blob_with_isa(
+            &divide_by_zero_emits_program(),
+            InstructionSetKind::Latest32,
+        ),
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+
+    let event = single_error_event(&doc, "polkavm_divide_by_zero");
+    let text = event["text"].as_str().expect("event text");
+    assert!(
+        text.starts_with("step=5 pc=") && text.ends_with(" divisor_reg=A2"),
+        "the event names the fifth step and the zero divisor register; got {text:?}"
+    );
+    let steps = step_snapshots(&doc);
+    assert_eq!(steps.len(), 6, "one step per instruction");
+    assert_eq!(
+        event["step_id"].as_i64(),
+        Some(steps[4].index),
+        "the error is raised at the zero division's step"
+    );
+    assert_eq!(steps[3].regs["arg4"], 2, "10 / 5 = 2, with no error");
+    assert_eq!(
+        steps[4].regs["arg2"], 0,
+        "the divisor is zero at the division"
+    );
+    assert_eq!(
+        steps[5].regs["arg0"],
+        i64::from(u32::MAX),
+        "execution continues with the RISC-V quotient u32::MAX"
+    );
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+}
+
+// misaligned_access_test: on the 64-bit ISA (which has `load_u32`), a
+// 4-byte aligned store, then a 4-byte load at an odd address. PolkaVM
+// performs the unaligned load; the recorder raises the error for it, and
+// only for it. The address is PolkaVM's 32-bit one: SP - 7 wraps within
+// 32 bits rather than carrying into bit 32.
+fn misaligned_access_emits_program() -> Vec<Instruction> {
+    vec![
+        asm::load_imm(A0, 0x1122_3344),
+        asm::store_indirect_u32(A0, SP, (-8i32) as u32),
+        asm::load_indirect_u32(A1, SP, (-7i32) as u32),
+        asm::ret(),
+    ]
+}
+
+#[test]
+fn test_misaligned_access_emits_io_error() {
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_misaligned_access_emits_io_error",
+        "misaligned_access_test",
+        &build_blob_with_isa(
+            &misaligned_access_emits_program(),
+            InstructionSetKind::Latest64,
+        ),
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+
+    let steps = step_snapshots(&doc);
+    assert_eq!(steps.len(), 4, "one step per instruction");
+    let sp = steps[2].regs["SP"];
+    let addr = (sp as u32).wrapping_sub(7);
+    let event = single_error_event(&doc, "polkavm_misaligned_access");
+    assert_eq!(
+        event["text"].as_str(),
+        Some(format!("step=3 op=load_indirect_u32 addr={addr:#x} size=4").as_str()),
+        "the event names the load, its 32-bit address and its width"
+    );
+    assert_eq!(
+        event["step_id"].as_i64(),
+        Some(steps[2].index),
+        "raised at the load's step"
+    );
+    // Bytes SP-8.. hold 44 33 22 11 00: the unaligned load at SP-7 reads
+    // 33 22 11 00.
+    assert_eq!(steps[3].regs["arg1"], 0x0011_2233, "the unaligned load ran");
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+}
+
+// sbrk_out_of_bounds_test: grow the heap by 0x1000 bytes with `sbrk`,
+// which returns the new heap top and maps memory up to the next page
+// boundary. Write the heap's last byte and read it back, then load the
+// first byte past the mapped region (the page-rounded heap top).
+fn sbrk_out_of_bounds_emits_program() -> Vec<Instruction> {
+    vec![
+        // -- 0..1 -- A0 = sbrk(0x1000): the new heap top
+        asm::load_imm(A1, 0x1000),
+        asm::sbrk(A0, A1),
+        // -- 2..4 -- the heap's last byte is writable and reads back
+        asm::load_imm(A2, 0xAB),
+        asm::store_indirect_u8(A2, A0, (-1i32) as u32),
+        asm::load_indirect_u8(A3, A0, (-1i32) as u32),
+        // -- 5..6 -- A4 = the heap top rounded up to its page: the end
+        //            of the mapped region
+        asm::add_imm_32(A4, A0, 0xFFF),
+        asm::and_imm(A4, A4, 0xFFFF_F000),
+        // -- 7 -- out of bounds
+        asm::load_indirect_u8(A5, A4, 0),
+        // Dead code.
+        asm::load_imm(A0, 999),
+        asm::ret(),
+    ]
+}
+
+#[test]
+fn test_sbrk_out_of_bounds_emits_io_error() {
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_sbrk_out_of_bounds_emits_io_error",
+        "sbrk_out_of_bounds_test",
+        &build_blob_with_isa(
+            &sbrk_out_of_bounds_emits_program(),
+            InstructionSetKind::Latest32,
+        ),
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+
+    let steps = step_snapshots(&doc);
+    assert_eq!(steps.len(), 8, "execution stops at the out-of-bounds load");
+    let heap_top = steps[2].regs["arg0"];
+    assert!(
+        heap_top > 0x1000,
+        "sbrk returned the new heap top; got {heap_top:#x}"
+    );
+    assert_eq!(
+        steps[5].regs["arg3"], 0xAB,
+        "the heap's last byte reads back"
+    );
+    let mapped_end = (heap_top + 0xFFF) & !0xFFF;
+    assert_eq!(
+        steps[7].regs["arg4"], mapped_end,
+        "A4 is the end of the mapped region"
+    );
+
+    let event = single_error_event(&doc, "polkavm_segfault");
+    let text = event["text"].as_str().expect("event text");
+    assert!(
+        text.starts_with("step=8 pc=")
+            && text.ends_with(&format!(
+                " op=load_indirect_u8 page_address={mapped_end:#x} page_size=1 write_protected=false"
+            )),
+        "the event names the load and the offending address; got {text:?}"
+    );
+    assert_eq!(
+        event["step_id"].as_i64(),
+        Some(steps[7].index),
+        "raised at the load's step"
+    );
+    assert!(
+        !values_for(&doc, "arg0").contains(&999),
+        "no step runs past the fault"
+    );
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+}
+
+// not_enough_gas_test: main calls a subroutine that loops forever; the
+// gas budget runs out inside it. The trace must tag the termination and
+// still close the subroutine, main and <toplevel> exactly once each.
+//
+//   BB0  load_imm_and_jump(RA, jt[0], BB1)      call the loop
+//   BB1  add_imm_32(A0, A0, 1); jump(BB1)       loop until out of gas
+//   BB2  (jt[0]) ret                            never reached
+fn not_enough_gas_emits_program() -> (Vec<Instruction>, Vec<u32>) {
+    let code = vec![
+        asm::load_imm_and_jump(RA, jump_table_address(0), 1),
+        asm::add_imm_32(A0, A0, 1),
+        asm::jump(1),
+        asm::ret(),
+    ];
+    (code, vec![2])
+}
+
+#[test]
+fn test_not_enough_gas_emits_io_error_and_balances_return() {
+    let _guard = GasLimitGuard::set(40);
+    let (code, jump_table) = not_enough_gas_emits_program();
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_not_enough_gas_emits_io_error_and_balances_return",
+        "not_enough_gas_test",
+        &build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32),
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+
+    let event = single_error_event(&doc, "polkavm_out_of_gas");
+    let text = event["text"].as_str().expect("event text");
+    let reported: u64 = text
+        .strip_prefix("step=")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("the event is exactly `step=<n>`; got {text:?}"));
+
+    let steps = step_snapshots(&doc);
+    let looping = steps[1].function.clone();
+    assert!(
+        looping.starts_with("fn_at_pc_"),
+        "the loop runs in the callee: {steps:?}"
+    );
+    assert!(
+        steps.len() > 4,
+        "the loop ran several iterations before gas ran out"
+    );
+    assert_eq!(steps[0].function, "main");
+    assert!(
+        steps[1..].iter().all(|s| s.function == looping),
+        "every later step is in the looping callee"
+    );
+    assert_eq!(
+        reported,
+        steps.len() as u64,
+        "the event names the last step"
+    );
+    assert_eq!(
+        event["step_id"].as_i64(),
+        Some(steps.last().unwrap().index),
+        "raised at the last step"
+    );
+    // A0 counts iterations: each pass of the add raises it by one.
+    let counter: Vec<i64> = steps[1..]
+        .iter()
+        .step_by(2)
+        .map(|s| s.regs["arg0"])
+        .collect();
+    let expected: Vec<i64> = (0..counter.len() as i64).collect();
+    assert_eq!(counter, expected, "A0 at each add, one more per iteration");
+
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec!["<toplevel>", "main", looping.as_str()],
+        "calls: <toplevel>, main, the loop"
+    );
+    let exits = doc["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "call_exit")
+        .count();
+    assert_eq!(exits, 3, "the loop, main and <toplevel> each exit");
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
 }
