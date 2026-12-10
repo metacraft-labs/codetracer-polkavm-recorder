@@ -22,6 +22,7 @@ build-decoder:
 test: build-decoder
   cargo test --locked
   bash tests/verify-cli-convention-no-silent-skip.sh
+  bash tests/verify-cli-convention-honours-cargo-target-dir.sh
 
 t: test
 
@@ -32,9 +33,10 @@ verify-cli-convention:
   bash tests/verify-cli-convention-no-silent-skip.sh
 
 # The CLI verifier must run the recorder Cargo built in the configured target
-# directory, not a hard-coded `target/debug/` path. Without an exported
-# CARGO_TARGET_DIR this builds into a fresh scratch directory.
-# Check that the CLI verifier honours CARGO_TARGET_DIR
+# directory (CARGO_TARGET_DIR or build.target-dir), not a hard-coded
+# `target/debug/` path. Runs the verifier against a stub crate in scratch
+# checkouts, so it needs no recorder build (seconds). `test` runs the same
+# script.
 verify-cli-convention-target-dir:
   bash tests/verify-cli-convention-honours-cargo-target-dir.sh
 

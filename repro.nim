@@ -11,12 +11,12 @@
 ## `shell(command = "bash scripts/...")` wrappers for the Rust build /
 ## test — delegation defeats the engine's incremental-build,
 ## action-cache, per-test invalidation, and the CI sharding the engine
-## grows into per ``reprobuild-specs/CI-Sharding.md``. The ONE
-## ``sh.shell`` edge below wraps the repo's CLI-convention verification
-## script, which is not a cargo target — it is a POSIX-shell assertion
-## harness that ``just test`` runs after ``cargo test`` (see ``Justfile``
-## ``test:``), so it is modelled as its own execute edge rather than
-## dropped.
+## grows into per ``reprobuild-specs/CI-Sharding.md``. The TWO
+## ``sh.shell`` edges below wrap the repo's CLI-convention verification
+## script and its target-directory regression test, which are not cargo
+## targets — they are POSIX-shell assertion harnesses that ``just test``
+## runs after ``cargo test`` (see ``Justfile`` ``test:``), so each is
+## modelled as its own execute edge rather than dropped.
 ##
 ## On Windows the recipe drives real reprobuild tool provisioning via
 ## the tarball entries the ``uses:`` packages declare (cargo, rustc,
@@ -48,7 +48,8 @@
 ## revisions CI clones (see the comment there).
 ##
 ## **Per-test platform gating.** ``just test`` is ``cargo test
-## --locked`` followed by the CLI-convention shell script — no test
+## --locked`` followed by the CLI-convention shell script and its
+## target-directory regression test — no test
 ## FILE in this repo carries a per-host gate. The ``tests/*.rs``
 ## integration tests build PolkaVM program blobs (either the checked-in
 ## ``test-programs/rust/flow_test.polkavm`` fixture or blobs assembled
@@ -62,8 +63,8 @@
 ## ``tests/test_tracer.rs`` is an explicit fixture-export utility cargo
 ## does not run by default (matching ``cargo test`` / ``just test``); it
 ## is compiled into the test binary but never executed, so no execute
-## edge is dropped. The shell verify edge is POSIX-portable (``bash``)
-## and is likewise unconditional.
+## edge is dropped. The shell verify edges are POSIX-portable (``bash``)
+## and are likewise unconditional.
 ##
 ## **Tool provisioning.** ``defaultToolProvisioning "path"`` matches the
 ## canonical Rust-recorder recipes: the nix dev shell puts ``cargo`` /
@@ -157,13 +158,23 @@ package codetracer_polkavm_recorder:
       "pkg-config"
       "openssl"
 
-    # POSIX shell — drives the CLI-convention verification edge below,
-    # the same ``bash tests/verify-cli-convention-no-silent-skip.sh``
-    # step ``just test`` runs after ``cargo test``.
+    # POSIX shell — drives the CLI-convention verification edges below,
+    # the same ``bash tests/verify-cli-convention-no-silent-skip.sh`` and
+    # ``bash tests/verify-cli-convention-honours-cargo-target-dir.sh``
+    # steps ``just test`` runs after ``cargo test``.
     "sh"
     "bash"
     "dirname"
     "grep"
+    # The target-dir regression test builds scratch stub checkouts, marks
+    # a planted stale binary executable and finds the stub's build by
+    # name.
+    "mktemp"
+    "mkdir"
+    "cp"
+    "chmod"
+    "find"
+    "rm"
     # ``nimble install --depsOnly`` in ``codetracer_trace_writer_nim``'s
     # build.rs fetches the FFI's requirements with git.
     "git"
@@ -301,6 +312,26 @@ package codetracer_polkavm_recorder:
       ],
       cacheable = false)
 
+    # ---- CLI-verifier target-directory regression edge -----------------
+    #
+    # ``just test`` runs ``bash
+    # tests/verify-cli-convention-honours-cargo-target-dir.sh`` right
+    # after the CLI-convention script. It copies that script, unchanged,
+    # into scratch checkouts of a stub crate (no ``target/`` by
+    # construction) and requires it to follow ``CARGO_TARGET_DIR`` and
+    # ``build.target-dir``, to ignore a stale ``target/debug`` binary,
+    # and to fail when the crate does not build. It builds only the stub,
+    # never the recorder, so it has no ``after``. Non-cacheable, like
+    # the script it checks (matching ``just test``).
+    let cliTargetDirVerify = shell(
+      command = "bash tests/verify-cli-convention-honours-cargo-target-dir.sh",
+      actionId = "codetracer-polkavm-recorder.verify-cli-convention-target-dir",
+      extraInputs = @[
+        "tests/verify-cli-convention-honours-cargo-target-dir.sh",
+        "tests/verify-cli-convention-no-silent-skip.sh"
+      ],
+      cacheable = false)
+
     # ---- Tool identities each edge runs --------------------------------
     #
     # A ``uses:`` declaration alone does not reach an edge: under typed
@@ -330,5 +361,15 @@ package codetracer_polkavm_recorder:
       elif defined(macosx):
         appendRegisteredActionToolIdentityRefs(action.id, ["clang", "pkg-config"])
     appendRegisteredActionToolIdentityRefs(cliVerify.id, ["sh", "bash", "dirname", "grep"])
+    # The target-dir regression test builds only a dependency-free stub
+    # crate: ``cargo`` and ``rustc``, the C compiler as rustc's linker,
+    # and its script's own tools.
+    appendRegisteredActionToolIdentityRefs(cliTargetDirVerify.id,
+      ["cargo", "rustc", "sh", "bash", "dirname", "grep", "mktemp", "mkdir",
+        "cp", "chmod", "find", "rm"])
+    when defined(linux):
+      appendRegisteredActionToolIdentityRefs(cliTargetDirVerify.id, ["gcc"])
+    elif defined(macosx):
+      appendRegisteredActionToolIdentityRefs(cliTargetDirVerify.id, ["clang"])
 
-    discard collect("test", @[testsRun.action, cliVerify])
+    discard collect("test", @[testsRun.action, cliVerify, cliTargetDirVerify])
