@@ -29,6 +29,24 @@ fn guest_dir() -> PathBuf {
         .join("rust-guest")
 }
 
+/// Whether this cargo accepts a `.json` target spec only behind
+/// `-Zjson-target-spec`. Newer cargo refuses the guest's JSON target without
+/// the flag; older cargo has no such flag and rejects it as unknown, so the
+/// flag is passed exactly when `cargo -Z help` lists it.
+fn cargo_gates_json_target_specs() -> bool {
+    let help = Command::new("cargo")
+        .args(["-Z", "help"])
+        .env("RUSTC_BOOTSTRAP", "1")
+        .output()
+        .expect("run cargo -Z help");
+    assert!(
+        help.status.success(),
+        "cargo -Z help failed:\n{}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    String::from_utf8_lossy(&help.stdout).contains("json-target-spec")
+}
+
 fn build_guest(target_dir: &Path) -> PathBuf {
     let sysroot = Command::new("rustc")
         .args(["--print", "sysroot"])
@@ -44,9 +62,15 @@ fn build_guest(target_dir: &Path) -> PathBuf {
         sysroot.display()
     );
     let guest = guest_dir();
-    let build = Command::new("cargo")
+    let mut cargo = Command::new("cargo");
+    cargo
         .current_dir(&guest)
-        .args(["build", "--release", "-Zbuild-std=core,alloc", "--target"])
+        .args(["build", "--release", "-Zbuild-std=core,alloc"]);
+    if cargo_gates_json_target_specs() {
+        cargo.arg("-Zjson-target-spec");
+    }
+    let build = cargo
+        .arg("--target")
         .arg(guest.join("riscv32emac-unknown-none-polkavm.json"))
         .env("RUSTC_BOOTSTRAP", "1")
         .env("CARGO_TARGET_DIR", target_dir)
