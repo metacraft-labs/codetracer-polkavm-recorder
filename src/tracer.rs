@@ -503,7 +503,9 @@ impl PolkaVmTracer {
                 .find(|export| export == "call" || export == "deploy")
                 .or_else(|| module.exports().find(|export| export == "main"))
                 .map(|e| e.program_counter())
-                .ok_or_else(|| eyre!("no 'call' or 'deploy' export found in Solidity blob"))?
+                .ok_or_else(|| {
+                    eyre!("no 'call', 'deploy' or 'main' export found in Solidity blob")
+                })?
         } else {
             module
                 .exports()

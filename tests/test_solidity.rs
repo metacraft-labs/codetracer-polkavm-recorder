@@ -4,7 +4,8 @@
 //! * Blob detection: a blob is Solidity when it exports `call` and/or
 //!   `deploy` but not `main`, or when its debug line programs name a `.sol`
 //!   file. A blob of the second kind that exports `main` and no `call` or
-//!   `deploy` is recorded from `main`.
+//!   `deploy` is recorded from `main`; one that exports none of the three is
+//!   refused with an error that names each.
 //! * `parse_resolc_debug_info`: the constructor (`deploy`) and runtime
 //!   (`call`) regions run from their export to the next export, or to the end
 //!   of the address space for the last one, and every instruction the debug
@@ -235,6 +236,27 @@ fn a_blob_with_main_and_a_sol_path_is_recorded_from_main() {
     }
     assert!(calls.iter().any(|name| name == "main"), "calls: {calls:?}");
     assert_eq!(sol_lines, [7, 8], "the steps in /contracts/Token.sol");
+}
+
+#[test]
+fn a_solidity_blob_with_no_entry_point_names_every_one_it_accepts() {
+    // A `.sol` path makes the blob Solidity, but it exports none of `call`,
+    // `deploy` and `main`: there is nothing to record from, and the error
+    // names each entry point the recorder would have run.
+    let bytes = blob_bytes_with_lines(&[(0, "helper")], "transfer", "/contracts/Token.sol", &[7]);
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let blob_path = tmp.path().join("Token.polkavm");
+    std::fs::write(&blob_path, &bytes).expect("write the blob");
+
+    let error = recorder::record(&blob_path, &tmp.path().join("trace"))
+        .expect_err("a blob with no entry point is not recorded");
+    let error = format!("{error:#}");
+    for entry_point in ["'call'", "'deploy'", "'main'"] {
+        assert!(
+            error.contains(entry_point),
+            "{entry_point} is not named in: {error}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
