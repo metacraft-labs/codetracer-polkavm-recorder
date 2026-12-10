@@ -34,6 +34,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use codetracer_trace_types::TraceLowLevelEvent;
 use polkavm_common::program::{Instruction, InstructionSetKind, Reg::*, asm};
 use polkavm_common::writer::ProgramBlobBuilder;
 
@@ -81,6 +82,148 @@ fn build_blob_with_isa(code: &[Instruction], isa: InstructionSetKind) -> Vec<u8>
     builder.into_vec().expect("failed to build program blob")
 }
 
+/// Build a blob like `build_blob_with_isa`, with a jump table. Entry `i`
+/// names basic block `jump_table[i]` and is reached by a dynamic jump to
+/// address `(i + 1) * 2` (PolkaVM's `VM_CODE_ADDRESS_ALIGNMENT`): the
+/// return addresses `load_imm_and_jump` links and the targets
+/// `jump_indirect` computes are such addresses.
+fn build_blob_with_jump_table(
+    code: &[Instruction],
+    jump_table: &[u32],
+    isa: InstructionSetKind,
+) -> Vec<u8> {
+    let mut builder = ProgramBlobBuilder::new(isa);
+    builder.set_stack_size(4096);
+    builder.set_rw_data_size(64);
+    builder.add_export_by_basic_block(0, b"main");
+    builder.set_code(code, jump_table);
+    builder.into_vec().expect("failed to build program blob")
+}
+
+/// The dynamic-jump address of jump-table entry `index`.
+const fn jump_table_address(index: u32) -> u32 {
+    (index + 1) * 2
+}
+
+/// The address PolkaVM puts in RA for the entry point: a jump to it
+/// returns to the host (`VM_ADDR_RETURN_TO_HOST`).
+const RETURN_TO_HOST: u32 = 0xFFFF_0000;
+
+/// One step of the trace with its register snapshot, as ct-print decodes
+/// it. Registers are snapshotted *before* the step's instruction runs, so
+/// in straight-line code the effect of the instruction at step `n` shows
+/// in the snapshot of step `n + 1`.
+#[derive(Debug, Clone)]
+struct StepSnapshot {
+    line: i64,
+    function: String,
+    regs: std::collections::BTreeMap<String, i64>,
+    args: Option<[i64; 6]>,
+}
+
+/// Every step outside `<toplevel>`, in order, with its registers.
+fn step_snapshots(doc: &serde_json::Value) -> Vec<StepSnapshot> {
+    let mut out = Vec::new();
+    for ev in doc["events"].as_array().expect("events array") {
+        if ev["kind"] != "step" || ev["function"] == "<toplevel>" {
+            continue;
+        }
+        let mut regs = std::collections::BTreeMap::new();
+        let mut args = None;
+        for v in ev["vars"].as_array().expect("step vars array") {
+            let name = v["varname"].as_str().expect("varname str");
+            if name == "args" {
+                let elements = v["value"]["elements"].as_array().expect("args elements");
+                assert_eq!(elements.len(), 6, "args Sequence holds A0..A5");
+                let mut packed = [0i64; 6];
+                for (i, el) in elements.iter().enumerate() {
+                    assert_eq!(el["kind"], "Int", "args[{i}] is an Int; got {el}");
+                    packed[i] = el["i"].as_i64().expect("args element i64");
+                }
+                args = Some(packed);
+                continue;
+            }
+            assert_eq!(
+                v["value"]["kind"], "Int",
+                "register {name} decodes as Int; got {v}"
+            );
+            regs.insert(
+                name.to_string(),
+                v["value"]["i"].as_i64().expect("register value i64"),
+            );
+        }
+        out.push(StepSnapshot {
+            line: ev["line"].as_i64().expect("step line"),
+            function: ev["function"].as_str().expect("step function").to_string(),
+            regs,
+            args,
+        });
+    }
+    out
+}
+
+/// Assert a straight-line fixture's exact per-instruction results.
+///
+/// `program[i]` is `(instruction, Some((register, value)))` when the
+/// instruction writes `register` with `value`: the snapshot of the step
+/// after it (step `i + 1`, the next instruction's) must hold exactly that
+/// value. The fixture must run every instruction once, in order, with one
+/// step each, and end with an instruction that writes nothing (`ret`).
+fn assert_straight_line_results(
+    doc: &serde_json::Value,
+    program: &[(Instruction, Option<(&str, i64)>)],
+) {
+    let steps = step_snapshots(doc);
+    assert_eq!(
+        steps.len(),
+        program.len(),
+        "one step per instruction of the straight-line fixture; got {} steps for {} instructions",
+        steps.len(),
+        program.len()
+    );
+    let mut lines: Vec<i64> = steps.iter().map(|s| s.line).collect();
+    lines.dedup();
+    assert_eq!(
+        lines.len(),
+        steps.len(),
+        "every step is at its own line: {lines:?}"
+    );
+    for (i, (instruction, expected)) in program.iter().enumerate() {
+        let Some((reg, value)) = expected else {
+            continue;
+        };
+        let after = steps
+            .get(i + 1)
+            .unwrap_or_else(|| panic!("instruction {i} ({instruction:?}) has no step after it"));
+        assert_eq!(
+            after.regs.get(*reg).copied(),
+            Some(*value),
+            "after instruction {i} ({instruction:?}) {reg} must be exactly {value:#x}; snapshot {:?}",
+            after.regs
+        );
+    }
+}
+
+/// The `io` events of a trace, in order.
+fn io_events(doc: &serde_json::Value) -> Vec<&serde_json::Value> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "io")
+        .collect()
+}
+
+/// The `call_entry` events of a trace, in order.
+fn call_entries(doc: &serde_json::Value) -> Vec<&serde_json::Value> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "call_entry")
+        .collect()
+}
+
 /// Record a programmatic blob into a fresh temp dir, then run
 /// `ct-print --full --strip-paths` and return the decoded JSON.
 fn record_and_dump_full(
@@ -101,11 +244,32 @@ fn record_and_dump_full_with_isa(
     code: &[Instruction],
     isa: InstructionSetKind,
 ) -> (serde_json::Value, PathBuf) {
+    let (doc, path, _) =
+        record_blob_and_dump_full(test_name, blob_basename, &build_blob_with_isa(code, isa));
+    (doc, path)
+}
+
+/// The raw `Call` and `Return` records of a trace, counted from the
+/// event stream the recorder wrote (not from ct-print's call tree, which
+/// reconstructs frames and so cannot show a surplus or missing Return).
+#[derive(Debug, PartialEq, Eq)]
+struct RawCallBalance {
+    calls: usize,
+    returns: usize,
+}
+
+/// Record an already-built blob, decode it with `ct-print --full
+/// --strip-paths`, and count its raw Call / Return records.
+fn record_blob_and_dump_full(
+    test_name: &str,
+    blob_basename: &str,
+    blob: &[u8],
+) -> (serde_json::Value, PathBuf, RawCallBalance) {
     let ct_print = require_ct_print(test_name);
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let blob_path = tmp.path().join(format!("{blob_basename}.polkavm"));
-    std::fs::write(&blob_path, build_blob_with_isa(code, isa)).expect("write blob");
+    std::fs::write(&blob_path, blob).expect("write blob");
 
     let out_dir = tmp.path().join("traces");
     std::fs::create_dir_all(&out_dir).unwrap();
@@ -138,10 +302,23 @@ fn record_and_dump_full_with_isa(
     let doc: serde_json::Value =
         serde_json::from_slice(&dump.stdout).expect("ct-print --full should emit valid JSON");
 
+    let raw = codetracer_trace_reader::ctfs_reader::read_trace_from_ctfs(&ct_files[0])
+        .expect("decode the raw event stream");
+    let balance = RawCallBalance {
+        calls: raw
+            .iter()
+            .filter(|e| matches!(e, TraceLowLevelEvent::Call(_)))
+            .count(),
+        returns: raw
+            .iter()
+            .filter(|e| matches!(e, TraceLowLevelEvent::Return(_)))
+            .count(),
+    };
+
     // Keep the temp dir alive until the JSON is parsed, then drop.
     let owned_path = blob_path.clone();
     drop(tmp);
-    (doc, owned_path)
+    (doc, owned_path, balance)
 }
 
 /// Assert `metadata.program` ends with the expected source filename.
@@ -3335,74 +3512,54 @@ fn test_set_less_than_test_via_ct_print_full() {
 }
 
 // ===========================================================================
-// indirect_call_dispatch_test — pins M11 limitation on jump_indirect(RA)
+// indirect_call_dispatch_test — computed dispatch through RA is a call
 // ===========================================================================
 //
-// RECORDER LIMITATION (M11):  the tracer's `jump_indirect` arm in
-// `src/tracer.rs::run_step_loop` treats EVERY `jump_indirect(RA, _)`
-// instruction as a function return (it emits `register_return`),
-// regardless of whether the value in RA was set up by a real
-// `load_imm_and_jump(RA, ret_pc, callee)` call sequence or by a
-// computed-dispatch pattern (load arbitrary target into RA → jump).
+// PolkaVM has no call or return opcode. A call links a return address
+// into RA and jumps; `ret` is `jump_indirect(RA, 0)`. The recorder keeps a
+// shadow call stack: an indirect jump is a return exactly when its target
+// is the return address of a frame still open, and any other jump through
+// RA is computed dispatch, a call.
 //
-// A correct recorder would distinguish:
-//   * `load_imm_and_jump(RA, ret, target)` followed eventually by
-//     `jump_indirect(RA, _)` ← this RA holds the saved return PC, so
-//     the indirect-jump IS a return.
-//   * Computed dispatch where the program loads an arbitrary target
-//     into RA (e.g. table lookup, function-pointer call) and then
-//     jumps via `jump_indirect(RA, _)` ← this is a CALL, not a return,
-//     because the target is the callee's PC, not a saved return PC.
-//
-// This fixture builds the second pattern: it loads an arbitrary
-// target (the address of an unreachable basic block we'll let trap)
-// into RA via plain `load_imm`, then `jump_indirect(RA, _)`.
-//
-// PIN: today the recorder emits exactly one `register_return` for the
-// computed dispatch (matching the entry-point Call(main)).  A future
-// fix that adds proper computed-call-vs-return disambiguation will
-// instead emit a `register_call` here, and this assertion will need
-// to be updated.  Keeping this strict pin now means the fix is
-// observable the moment it lands.
+// Until that stack existed the recorder treated EVERY `jump_indirect(RA,
+// _)` as a return, so computed dispatch closed the caller's frame instead
+// of opening the callee's. `test_indirect_call_dispatch_pin` keeps the
+// fixture that pinned that limitation and now pins the correct reading.
+
+// The fixture that pinned the limitation: load an arbitrary target into
+// RA with plain `load_imm` (no jump-table entry lives at 0xFFFF_F000) and
+// jump through it.
 fn indirect_call_dispatch_program() -> Vec<Instruction> {
-    // Target: the program contains a `load_imm` then `jump_indirect(RA, 0)`.
-    // RA gets loaded with an arbitrary value (NOT a real ret-PC) — we use
-    // 0xFFFF_F000, which is well outside the program's own code segment,
-    // so the indirect jump leaves the program and PolkaVM finishes.
     vec![
-        // -- 0 -- A0 sentinel so the trace shows we set up state before
-        //          the computed dispatch
+        // -- 0 -- A0 sentinel: state set up before the dispatch.
         asm::load_imm(A0, 0x4242),
-        // -- 1 -- Load an arbitrary target into RA (NOT a real return PC).
-        //          The target points outside the program; the indirect
-        //          jump will land there and PolkaVM will trap or finish.
+        // -- 1 -- An arbitrary target in RA (not a return address).
         asm::load_imm(RA, 0xFFFF_F000),
-        // -- 2 -- Computed dispatch via RA — a future-correct recorder
-        //          would emit register_call here; today it emits
-        //          register_return.
+        // -- 2 -- Computed dispatch via RA: a call. PolkaVM then traps,
+        //          since no code lives at that address.
         asm::jump_indirect(RA, 0),
-        // Dead code — not reached because the indirect jump leaves
-        // the program.
+        // Dead code — not reached.
         asm::load_imm(A0, 0xDEAD),
         asm::ret(),
     ]
 }
 
 #[test]
-fn test_indirect_call_dispatch_test_via_ct_print_full() {
-    let (doc, source_path) = record_and_dump_full(
-        "test_indirect_call_dispatch_test_via_ct_print_full",
+fn test_indirect_call_dispatch_pin() {
+    let (doc, source_path, balance) = record_blob_and_dump_full(
+        "test_indirect_call_dispatch_pin",
         "indirect_call_dispatch_test",
-        &indirect_call_dispatch_program(),
+        &build_blob_with_isa(
+            &indirect_call_dispatch_program(),
+            InstructionSetKind::Latest32,
+        ),
     );
 
     assert_metadata_program_ends_with(&doc, &source_path);
     assert_step_indices_monotonic(&doc);
 
-    // The recorder synthesises exactly one Call event for the program
-    // entry-point (`main`).  Today the computed dispatch via RA does
-    // NOT add a second `call_entry` — it triggers the recorder's
-    // jump_indirect(RA, _) arm which emits register_return only.
+    // The dispatch opens a frame for its target; with no code there, the
+    // callee is named by its address.
     let functions: Vec<&str> = doc["functions"]
         .as_array()
         .expect("functions array")
@@ -3411,89 +3568,286 @@ fn test_indirect_call_dispatch_test_via_ct_print_full() {
         .collect();
     assert_eq!(
         functions,
-        vec!["<toplevel>", "main"],
-        "indirect_call_dispatch_test must register only the entry-point \
-         `main`; got {:?}",
-        functions
-    );
-
-    let counts = &doc["counts"];
-    // CURRENT (incorrect) behaviour: the jump_indirect(RA, _) arm emits
-    // ONLY `register_return` for the computed dispatch — no extra call.
-    // A future correct recorder would emit `register_call` here, raising
-    // the call count to 2 and the call_entry sequence to `main` +
-    // `<computed-target>`.  This pin is intentionally strict so that
-    // future fix surfaces immediately.
-    //
-    // M11 LIMITATION: the recorder cannot tell the difference between
-    // a real return (RA set up by a `load_imm_and_jump`) and a computed
-    // call (RA loaded with an arbitrary target via `load_imm` etc.).
-    // See `src/tracer.rs::run_step_loop` jump_indirect arm.
-    assert_eq!(
-        counts["calls"].as_u64(),
-        Some(2),
-        "M11 LIMITATION: only the entry-point Call(main) surfaces — the \
-         computed dispatch via RA is misclassified as register_return; \
-         a future recorder fix that adds proper call-vs-return \
-         disambiguation will raise this to 2 and break this pin; counts={counts}"
+        vec!["<toplevel>", "main", "fn_at_addr_0xfffff000"],
+        "the computed dispatch is a call to its target"
     );
     assert_eq!(
         observed_call_sequence(&doc),
-        vec!["<toplevel>".to_string(), "main".to_string()],
-        "M11 LIMITATION: call_entry sequence is just [main]; the computed \
-         dispatch should add a second entry once the recorder supports \
-         computed-call detection"
+        vec!["<toplevel>", "main", "fn_at_addr_0xfffff000"],
+        "call_entry sequence: <toplevel>, main, the dispatch target"
     );
-
-    // Count the call_exit events: this program produces exactly ONE
-    // call_entry (the entry-point `main`) but TWO `register_return`
-    // calls in the recorder — one from the jump_indirect(RA, _) arm
-    // (the M11 misclassification: it treats the computed dispatch as
-    // a return), and one from the Trap arm that fires when PolkaVM
-    // lands at the unmapped 0xFFFF_F000 target.  ct-print --full
-    // surfaces both as `call_exit` events in the events stream.
-    //
-    // (Empirically observed: ct-print emits exactly one synthetic
-    // `call_exit` here — the writer / ct-print pipeline collapses
-    // unbalanced returns onto the outermost frame.  The load-bearing
-    // pin is the call_entry count + the dead-code invariant + the
-    // single-`main` functions table.)
-    let events = doc["events"].as_array().expect("events array");
-    let call_exits: usize = events.iter().filter(|e| e["kind"] == "call_exit").count();
-    let call_entries: usize = events.iter().filter(|e| e["kind"] == "call_entry").count();
+    let entries = call_entries(&doc);
     assert_eq!(
-        call_entries, 2,
-        "expected exactly 2 call_entry events (<toplevel> + the entry-point Call); got {call_entries}"
+        entries[2]["depth"].as_i64(),
+        Some(2),
+        "the dispatch target runs inside main"
     );
     assert_eq!(
-        call_exits, 2,
-        "expected exactly 2 call_exit events (ct-print collapses the multiple \
-         register_return invocations from the M11 misclassification + \
-         Trap arm onto the <toplevel> + entry-point frame exits); got {call_exits}"
+        entries[2]["parent_call_key"], entries[1]["call_key"],
+        "main is the dispatch target's caller"
+    );
+    assert_eq!(
+        doc["counts"]["calls"].as_u64(),
+        Some(3),
+        "counts={}",
+        doc["counts"]
     );
 
-    // The pre-dispatch sentinel must surface in A0 — proves the
-    // recorder stepped through the load_imm(A0, 0x4242) before the
-    // computed dispatch.
+    // The jump traps; the trap closes every open frame exactly once.
+    assert_eq!(
+        balance,
+        RawCallBalance {
+            calls: 3,
+            returns: 3
+        },
+        "every Call has exactly one Return"
+    );
+    let exits = doc["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "call_exit")
+        .count();
+    assert_eq!(exits, 3, "three frames exit");
+    let io = io_events(&doc);
+    assert_eq!(io.len(), 1, "exactly one io event, the trap");
+    assert_eq!(io[0]["io_kind"], "Error");
+    assert_eq!(io[0]["metadata"], "polkavm_trap");
+
+    // The pre-dispatch sentinel surfaces; the dead code does not.
     let a0 = values_for(&doc, "arg0");
     assert!(
         a0.contains(&0x4242),
-        "A0 should snapshot the pre-dispatch sentinel 0x4242; got {a0:?}"
+        "A0 = 0x4242 before the dispatch; got {a0:?}"
     );
-    // The dead-code sentinel (after the indirect jump) must NOT surface.
     assert!(
         !a0.contains(&0xDEAD),
-        "A0 must NOT snapshot the post-dispatch dead-code sentinel \
-         0xDEAD — control flow continued past the indirect jump; got {a0:?}"
+        "dead code after the dispatch ran; A0 = {a0:?}"
     );
-
-    // RA must surface the computed dispatch target 0xFFFF_F000 — the
-    // step before the jump.
     let ra = values_for(&doc, "RA");
     assert!(
         ra.contains(&0xFFFF_F000),
-        "RA should snapshot the computed dispatch target 0xFFFF_F000; got {ra:?}"
+        "RA holds the dispatch target; got {ra:?}"
     );
+}
+
+// A real call and return, then computed dispatch to code that exists.
+//
+//   BB0  load_imm(A0, 0x4242); load_imm_and_jump(RA, jt[0], BB1)  call BB1
+//   BB1  load_imm(A1, 7); ret                                     returns to jt[0]
+//   BB2  (jt[0]) load_imm(RA, jt[1]); jump_indirect(RA, 0)        dispatch to BB3
+//   BB3  (jt[1]) load_imm(A2, 9); load_imm(T0, host);
+//        jump_indirect(T0, 0)                                     back to the host
+//
+// The `ret` in BB1 jumps to the return address the call linked: a return.
+// The jump in BB2 goes through RA to an address no open frame returns to:
+// a call, not a return. The last jump returns to the host: it closes the
+// dispatch target's frame and main's.
+fn indirect_call_and_dispatch_program() -> (Vec<Instruction>, Vec<u32>) {
+    let code = vec![
+        // BB0
+        asm::load_imm(A0, 0x4242),
+        asm::load_imm_and_jump(RA, jump_table_address(0), 1),
+        // BB1: the directly called subroutine
+        asm::load_imm(A1, 7),
+        asm::ret(),
+        // BB2: jt[0], where the call returns
+        asm::load_imm(RA, jump_table_address(1)),
+        asm::jump_indirect(RA, 0),
+        // BB3: jt[1], the dispatch target
+        asm::load_imm(A2, 9),
+        asm::load_imm(T0, RETURN_TO_HOST),
+        asm::jump_indirect(T0, 0),
+    ];
+    (code, vec![2, 3])
+}
+
+#[test]
+fn test_indirect_call_dispatch_via_ct_print_full() {
+    let (code, jump_table) = indirect_call_and_dispatch_program();
+    let (doc, source_path, balance) = record_blob_and_dump_full(
+        "test_indirect_call_dispatch_via_ct_print_full",
+        "indirect_call_dispatch_test",
+        &build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32),
+    );
+
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+
+    // Steps run in main, the subroutine, main again, then the dispatch
+    // target: name the callees by the functions their steps are in.
+    let steps = step_snapshots(&doc);
+    let functions_by_step: Vec<&str> = steps.iter().map(|s| s.function.as_str()).collect();
+    assert_eq!(
+        functions_by_step.len(),
+        9,
+        "one step per instruction: {functions_by_step:?}"
+    );
+    let subroutine = functions_by_step[2];
+    let dispatched = functions_by_step[6];
+    assert!(
+        subroutine.starts_with("fn_at_pc_"),
+        "the subroutine: {functions_by_step:?}"
+    );
+    assert!(
+        dispatched.starts_with("fn_at_pc_"),
+        "the dispatch target: {functions_by_step:?}"
+    );
+    assert_ne!(subroutine, dispatched, "two distinct callees");
+    assert_eq!(
+        functions_by_step,
+        vec![
+            "main", "main", subroutine, subroutine, "main", "main", dispatched, dispatched,
+            dispatched,
+        ],
+        "the call returns to main and the dispatch enters its target"
+    );
+
+    // Calls: <toplevel>, main, the subroutine, the dispatch target — the
+    // dispatch is a call (not a return), and a sibling of the subroutine.
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec!["<toplevel>", "main", subroutine, dispatched],
+        "call_entry sequence"
+    );
+    let entries = call_entries(&doc);
+    for callee in &entries[2..] {
+        assert_eq!(
+            callee["depth"].as_i64(),
+            Some(2),
+            "callees run inside main: {callee}"
+        );
+        assert_eq!(
+            callee["parent_call_key"], entries[1]["call_key"],
+            "main is the caller: {callee}"
+        );
+    }
+    assert_eq!(
+        doc["counts"]["calls"].as_u64(),
+        Some(4),
+        "counts={}",
+        doc["counts"]
+    );
+    assert_eq!(
+        balance,
+        RawCallBalance {
+            calls: 4,
+            returns: 4
+        },
+        "every Call has exactly one Return: the subroutine's ret, the jump \
+         back to the host (closing the dispatch target and main) and <toplevel>"
+    );
+    assert!(io_events(&doc).is_empty(), "no errors");
+
+    // The work in each callee happened: A1 = 7 after the subroutine, A2 = 9
+    // after the dispatch target's first instruction.
+    assert_eq!(
+        steps[3].regs["arg1"], 7,
+        "A1 after the subroutine's load_imm"
+    );
+    assert_eq!(
+        steps[7].regs["arg2"], 9,
+        "A2 after the dispatch target's load_imm"
+    );
+    assert_eq!(
+        steps[5].regs["RA"],
+        i64::from(jump_table_address(1)),
+        "RA holds the computed dispatch target at the jump"
+    );
+}
+
+// `load_imm_and_jump_indirect(ra, base, value, offset)` links `value`
+// into `ra` and jumps to `base + offset`: an indirect call. Called twice
+// here, once through T0 and once with RA itself as the base, where the
+// target must be read from RA before the return address replaces it.
+//
+//   BB0  load_imm(T0, jt[0]); load_imm_and_jump_indirect(RA, T0, jt[1], 0)
+//   BB1  (jt[0]) add_imm_32(A1, A1, 1); ret
+//   BB2  (jt[1]) load_imm(RA, jt[0]); load_imm_and_jump_indirect(RA, RA, jt[2], 0)
+//   BB3  (jt[2]) load_imm(A2, 0x88); load_imm(RA, host); ret
+//
+// The second call overwrote main's link, so BB3 reloads the host address
+// before its `ret`, which then returns from main.
+fn load_imm_and_jump_indirect_program() -> (Vec<Instruction>, Vec<u32>) {
+    let code = vec![
+        // BB0
+        asm::load_imm(T0, jump_table_address(0)),
+        asm::load_imm_and_jump_indirect(RA, T0, jump_table_address(1), 0),
+        // BB1: jt[0], the subroutine
+        asm::add_imm_32(A1, A1, 1),
+        asm::ret(),
+        // BB2: jt[1]
+        asm::load_imm(RA, jump_table_address(0)),
+        asm::load_imm_and_jump_indirect(RA, RA, jump_table_address(2), 0),
+        // BB3: jt[2]
+        asm::load_imm(A2, 0x88),
+        asm::load_imm(RA, RETURN_TO_HOST),
+        asm::ret(),
+    ];
+    (code, vec![1, 2, 3])
+}
+
+#[test]
+fn test_load_imm_and_jump_indirect_emits_call() {
+    let (code, jump_table) = load_imm_and_jump_indirect_program();
+    let (doc, source_path, balance) = record_blob_and_dump_full(
+        "test_load_imm_and_jump_indirect_emits_call",
+        "load_imm_and_jump_indirect_test",
+        &build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32),
+    );
+
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+
+    let steps = step_snapshots(&doc);
+    let functions_by_step: Vec<&str> = steps.iter().map(|s| s.function.as_str()).collect();
+    assert_eq!(
+        functions_by_step.len(),
+        11,
+        "one step per executed instruction: {functions_by_step:?}"
+    );
+    let subroutine = functions_by_step[2];
+    assert!(
+        subroutine.starts_with("fn_at_pc_"),
+        "the callee: {functions_by_step:?}"
+    );
+    assert_eq!(
+        functions_by_step,
+        vec![
+            "main", "main", subroutine, subroutine, "main", "main", subroutine, subroutine, "main",
+            "main", "main",
+        ],
+        "both indirect calls enter the subroutine and return to main"
+    );
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec!["<toplevel>", "main", subroutine, subroutine],
+        "each load_imm_and_jump_indirect is a call"
+    );
+    let entries = call_entries(&doc);
+    for callee in &entries[2..] {
+        assert_eq!(
+            callee["depth"].as_i64(),
+            Some(2),
+            "callee runs inside main: {callee}"
+        );
+        assert_eq!(
+            callee["parent_call_key"], entries[1]["call_key"],
+            "main is the caller"
+        );
+    }
+    assert_eq!(
+        balance,
+        RawCallBalance {
+            calls: 4,
+            returns: 4
+        },
+        "each call returns exactly once, then main and <toplevel>"
+    );
+    assert!(io_events(&doc).is_empty(), "no errors");
+    assert_eq!(steps[4].regs["arg1"], 1, "A1 after the first call");
+    assert_eq!(steps[8].regs["arg1"], 2, "A1 after the second call");
+    assert_eq!(steps[9].regs["arg2"], 0x88, "A2 after the last load_imm");
 }
 
 // ===========================================================================

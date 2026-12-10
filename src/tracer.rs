@@ -83,6 +83,58 @@ fn read_guest_utf8(instance: &mut polkavm::RawInstance, ptr: u64, len: u64) -> O
     String::from_utf8(bytes).ok()
 }
 
+/// Shadow call stack for in-program subroutine calls on the bytecode path.
+///
+/// PolkaVM has no call or return opcode. A call links a return address
+/// into a register and jumps (`load_imm_and_jump`,
+/// `load_imm_and_jump_indirect`); a return is an indirect jump to that
+/// address (`jump_indirect(RA, 0)`, spelt `ret`). Return addresses are
+/// jump-table addresses, the same values `jump_indirect` computes, so an
+/// indirect jump is a return exactly when its target is the return
+/// address of a frame that is still open. Anything else that jumps
+/// through `RA` is computed dispatch: a call whose return address the
+/// recorder cannot know.
+struct ShadowCallStack {
+    /// Return address of each open frame, outermost first. `None` marks
+    /// a frame entered by computed dispatch; it closes when control
+    /// returns to a frame below it.
+    frames: Vec<Option<u32>>,
+    /// Program counter of each jump-table entry, by index.
+    jump_table: Vec<u32>,
+}
+
+impl ShadowCallStack {
+    /// The program counter a dynamic jump to `address` lands on, if the
+    /// address names a jump-table entry.
+    fn resolve(&self, address: u32) -> Option<u32> {
+        use polkavm_common::abi::VM_CODE_ADDRESS_ALIGNMENT;
+        if address == 0 || address & (VM_CODE_ADDRESS_ALIGNMENT - 1) != 0 {
+            return None;
+        }
+        let index = (address / VM_CODE_ADDRESS_ALIGNMENT - 1) as usize;
+        self.jump_table.get(index).copied()
+    }
+
+    /// The trace name of a function entered by a dynamic jump to
+    /// `address`: the same `fn_at_pc_<pc>` a direct call to that code
+    /// gets, or `fn_at_addr_<address>` when no code lives there.
+    fn callee_name(&self, address: u32) -> String {
+        match self.resolve(address) {
+            Some(pc) => format!("fn_at_pc_{pc}"),
+            None => format!("fn_at_addr_{address:#x}"),
+        }
+    }
+
+    /// How many open frames a jump to `target` closes: every frame above
+    /// and including the innermost one whose return address is `target`.
+    fn frames_closed_by(&self, target: u32) -> Option<usize> {
+        self.frames
+            .iter()
+            .rposition(|frame| *frame == Some(target))
+            .map(|index| self.frames.len() - index)
+    }
+}
+
 /// The main tracer struct that captures PolkaVM execution traces.
 pub struct PolkaVmTracer {
     writer: Box<dyn TraceWriter + Send>,
@@ -152,6 +204,7 @@ impl PolkaVmTracer {
             .instructions()
             .map(|parsed| (parsed.offset.0, parsed.kind))
             .collect();
+        let jump_table: Vec<u32> = blob.jump_table().into_iter().map(|pc| pc.0).collect();
 
         // -- 3. Create engine and module with step tracing -------------------------------
         let engine_config = Config::from_env()
@@ -359,6 +412,7 @@ impl PolkaVmTracer {
                 &source_mapper,
                 &variable_info,
                 &instruction_at_pc,
+                jump_table,
                 blob_path,
                 &mut registered_paths,
             )?;
@@ -888,12 +942,14 @@ impl PolkaVmTracer {
     }
 
     /// Run the step loop, processing each instruction and emitting trace events.
+    #[allow(clippy::too_many_arguments)]
     fn run_step_loop(
         &mut self,
         instance: &mut polkavm::RawInstance,
         source_mapper: &SourceMapper,
         variable_info: &DwarfVariableInfo,
         instruction_at_pc: &HashMap<u32, Instruction>,
+        jump_table: Vec<u32>,
         blob_path: &Path,
         registered_paths: &mut HashSet<PathBuf>,
     ) -> Result<()> {
@@ -901,6 +957,12 @@ impl PolkaVmTracer {
         let args_seq_type_id = self.args_seq_type_id.unwrap();
         let mut step_count: u64 = 0;
         let mut prev_line: Option<(PathBuf, u32, Option<u32>)> = None;
+        // The entry point's own frame (the `register_call` emitted by the
+        // caller) returns to the address the host put in RA.
+        let mut call_stack = ShadowCallStack {
+            frames: vec![Some(instance.reg(Reg::RA) as u32)],
+            jump_table,
+        };
 
         loop {
             let interrupt = instance
@@ -966,35 +1028,30 @@ impl PolkaVmTracer {
                     );
 
                     // Detect in-program subroutine call / return patterns
-                    // and synthesise Call / Return trace events for them.
+                    // and synthesise Call / Return trace events for them,
+                    // against the shadow call stack (see `ShadowCallStack`):
                     //
-                    // PolkaVM has no native "call" or "ret" opcode — by
-                    // convention RISC-V-style ABIs use:
-                    //
-                    //   * `load_imm_and_jump(RA, ret_pc, callee_pc)` to
-                    //     "set RA = ret_pc; jump to callee_pc" — i.e. a
-                    //     function call that lets the callee return via
-                    //     `jump_indirect(RA, 0)`.
-                    //   * `jump_indirect(RA, 0)` (also spelt `ret`) to
-                    //     return to whatever address sits in RA.
+                    //   * `load_imm_and_jump(RA, ret, callee)` and
+                    //     `load_imm_and_jump_indirect(RA, base, ret, off)`
+                    //     link `ret` into RA and jump: a call returning
+                    //     to `ret`.
+                    //   * an indirect jump whose target is the return
+                    //     address of an open frame returns from that
+                    //     frame (and from any computed-dispatch frames
+                    //     above it).
+                    //   * any other `jump_indirect(RA, _)` jumps to an
+                    //     address the program computed into RA: computed
+                    //     dispatch, a call. Other indirect jumps (jump
+                    //     tables, computed goto) stay plain steps.
                     //
                     // Step tracing fires *before* the instruction at PC
-                    // executes, so we emit the Call before the jump
-                    // happens (next Step lands at the callee) and the
-                    // Return before the ret-jump happens (next Step
-                    // lands at the return PC, or `Finished` if RA pointed
-                    // outside the program).
-                    //
-                    // Pre-fix the recorder ignored these patterns entirely:
-                    // `counts.calls` was 0 for every blob that didn't go
-                    // through `ecalli`, even when the bytecode contained
-                    // a deep in-program subroutine chain.  See
-                    // `tests/test_recorder_coverage.rs::
-                    //  test_in_program_nested_subroutines_emit_call_events`
-                    // for the regression pin.
+                    // executes, so the registers read here are the
+                    // instruction's inputs, the Call is emitted before the
+                    // jump happens (the next Step lands at the callee) and
+                    // the Return before the return-jump happens.
                     if let Some(instruction) = instruction_at_pc.get(&pc.0) {
                         match *instruction {
-                            Instruction::load_imm_and_jump(_ra, _value, target) => {
+                            Instruction::load_imm_and_jump(_ra, value, target) => {
                                 let callee_name = format!("fn_at_pc_{target}");
                                 let callee_fn_id = TraceWriter::ensure_function_id(
                                     &mut *self.writer,
@@ -1003,14 +1060,44 @@ impl PolkaVmTracer {
                                     Line(0),
                                 );
                                 TraceWriter::register_call(&mut *self.writer, callee_fn_id, vec![]);
+                                call_stack.frames.push(Some(value));
                             }
-                            Instruction::jump_indirect(base, _offset) => {
-                                // Treat `jump_indirect(RA, _)` as a return.
-                                // Other indirect jumps (computed-goto /
-                                // jump-table dispatch) are not call/return
-                                // boundaries and are left as plain steps.
-                                if base.get() == Reg::RA {
-                                    TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+                            Instruction::load_imm_and_jump_indirect(_ra, base, value, offset) => {
+                                // The target is computed from `base` before
+                                // the return address is linked, so read it
+                                // now even when `base` is the link register.
+                                let target = (instance.reg(base.get()) as u32).wrapping_add(offset);
+                                let callee_name = call_stack.callee_name(target);
+                                let callee_fn_id = TraceWriter::ensure_function_id(
+                                    &mut *self.writer,
+                                    &callee_name,
+                                    blob_path,
+                                    Line(0),
+                                );
+                                TraceWriter::register_call(&mut *self.writer, callee_fn_id, vec![]);
+                                call_stack.frames.push(Some(value));
+                            }
+                            Instruction::jump_indirect(base, offset) => {
+                                let target = (instance.reg(base.get()) as u32).wrapping_add(offset);
+                                if let Some(closed) = call_stack.frames_closed_by(target) {
+                                    for _ in 0..closed {
+                                        TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+                                        call_stack.frames.pop();
+                                    }
+                                } else if base.get() == Reg::RA {
+                                    let callee_name = call_stack.callee_name(target);
+                                    let callee_fn_id = TraceWriter::ensure_function_id(
+                                        &mut *self.writer,
+                                        &callee_name,
+                                        blob_path,
+                                        Line(0),
+                                    );
+                                    TraceWriter::register_call(
+                                        &mut *self.writer,
+                                        callee_fn_id,
+                                        vec![],
+                                    );
+                                    call_stack.frames.push(None);
                                 }
                             }
 
@@ -1250,8 +1337,8 @@ impl PolkaVmTracer {
                     }
                 }
                 InterruptKind::Finished => {
-                    // Emit the final return.
-                    TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+                    // The entry point's frame closed when it jumped back
+                    // to the host; frames still open close below.
                     eprintln!("Execution finished after {} steps", step_count);
 
                     // Capture return value from A0.
@@ -1308,7 +1395,6 @@ impl PolkaVmTracer {
                             &format!("step={step_count} pc={trap_pc:?}"),
                         );
                     }
-                    TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
                     break;
                 }
                 InterruptKind::Ecalli(index) => {
@@ -1587,7 +1673,6 @@ impl PolkaVmTracer {
                             segfault.is_write_protected,
                         ),
                     );
-                    TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
                     break;
                 }
                 InterruptKind::NotEnoughGas => {
@@ -1598,10 +1683,17 @@ impl PolkaVmTracer {
                         "polkavm_out_of_gas",
                         &format!("step={step_count}"),
                     );
-                    TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
                     break;
                 }
             }
+        }
+
+        // However execution ended, every frame still open on the shadow
+        // call stack (the entry point's included, when it did not return
+        // to the host) gets exactly one Return, so the trace's calls and
+        // returns balance and a trap closes every frame it unwound.
+        while call_stack.frames.pop().is_some() {
+            TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
         }
 
         Ok(())
