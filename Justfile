@@ -31,6 +31,13 @@ test-rust:
 verify-cli-convention:
   bash tests/verify-cli-convention-no-silent-skip.sh
 
+# The CLI verifier must run the recorder Cargo built in the configured target
+# directory, not a hard-coded `target/debug/` path. Without an exported
+# CARGO_TARGET_DIR this builds into a fresh scratch directory.
+# Check that the CLI verifier honours CARGO_TARGET_DIR
+verify-cli-convention-target-dir:
+  bash tests/verify-cli-convention-honours-cargo-target-dir.sh
+
 lint:
   cargo fmt --check
   cargo clippy --locked --all-targets -- -D warnings
