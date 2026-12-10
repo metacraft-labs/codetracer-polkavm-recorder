@@ -202,6 +202,14 @@ fn assert_straight_line_results(
             "after instruction {i} ({instruction:?}) {reg} must be exactly {value:#x}; snapshot {:?}",
             after.regs
         );
+        // A write the register already held would pass even if the
+        // instruction did nothing: every checked write must change it.
+        assert_ne!(
+            steps[i].regs.get(*reg).copied(),
+            Some(*value),
+            "{reg} already held {value:#x} before instruction {i} ({instruction:?}): \
+             the fixture cannot tell a correct write from none"
+        );
     }
 }
 
@@ -256,9 +264,12 @@ fn record_and_dump_full_with_isa(
 /// frames still open at `close`, and refuses a Return with no open frame,
 /// leaving only a `call stack underflow` notice in its thread-local
 /// `last_error`. So the recorded call tree cannot show a recorder that
-/// returns too often; this notice can. (A recorder that returns too
-/// seldom is covered by the shadow-call-stack unit tests in
-/// `src/tracer.rs`.)
+/// returns too often; this notice can. Nor can it show one that returns
+/// too seldom: a frame the writer closes at `close` gets the same record
+/// as a Return the recorder emits at the last step (same exit step, a
+/// `Void` return value), so a count of `call_exit` events checks which
+/// frames were open, not who closed them. The recorder's own closing is
+/// covered by the shadow-call-stack unit tests in `src/tracer.rs`.
 #[derive(Debug, PartialEq, Eq)]
 struct WriterReport {
     unmatched_return: bool,
@@ -3985,13 +3996,12 @@ fn test_indirect_call_dispatch_pin() {
 //   BB0  load_imm(A0, 0x4242); load_imm_and_jump(RA, jt[0], BB1)  call BB1
 //   BB1  load_imm(A1, 7); ret                                     returns to jt[0]
 //   BB2  (jt[0]) load_imm(RA, jt[1]); jump_indirect(RA, 0)        dispatch to BB3
-//   BB3  (jt[1]) load_imm(A2, 9); load_imm(T0, host);
-//        jump_indirect(T0, 0)                                     back to the host
+//   BB3  (jt[1]) load_imm(A2, 9); load_imm(RA, host); ret        back to the host
 //
 // The `ret` in BB1 jumps to the return address the call linked: a return.
 // The jump in BB2 goes through RA to an address no open frame returns to:
-// a call, not a return. The last jump returns to the host: it closes the
-// dispatch target's frame and main's.
+// a call, not a return. The last `ret` goes to main's return address, the
+// host: it closes the dispatch target's frame and main's.
 fn indirect_call_and_dispatch_program() -> (Vec<Instruction>, Vec<u32>) {
     let code = vec![
         // BB0
@@ -4005,8 +4015,8 @@ fn indirect_call_and_dispatch_program() -> (Vec<Instruction>, Vec<u32>) {
         asm::jump_indirect(RA, 0),
         // BB3: jt[1], the dispatch target
         asm::load_imm(A2, 9),
-        asm::load_imm(T0, RETURN_TO_HOST),
-        asm::jump_indirect(T0, 0),
+        asm::load_imm(RA, RETURN_TO_HOST),
+        asm::ret(),
     ];
     (code, vec![2, 3])
 }
@@ -4014,17 +4024,21 @@ fn indirect_call_and_dispatch_program() -> (Vec<Instruction>, Vec<u32>) {
 #[test]
 fn test_indirect_call_dispatch_via_ct_print_full() {
     let (code, jump_table) = indirect_call_and_dispatch_program();
+    let blob = build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32);
+    let offsets = instruction_offsets(&blob, code.len());
     let (doc, source_path, writer) = record_blob_and_dump_full(
         "test_indirect_call_dispatch_via_ct_print_full",
         "indirect_call_dispatch_test",
-        &build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32),
+        &blob,
     );
 
     assert_metadata_program_ends_with(&doc, &source_path);
     assert_step_indices_monotonic(&doc);
 
     // Steps run in main, the subroutine, main again, then the dispatch
-    // target: name the callees by the functions their steps are in.
+    // target. A callee is named by the code offset it starts at, whether
+    // it is called directly (BB1, instruction 2) or reached through the
+    // jump table (BB3, instruction 6).
     let steps = step_snapshots(&doc);
     let functions_by_step: Vec<&str> = steps.iter().map(|s| s.function.as_str()).collect();
     assert_eq!(
@@ -4032,17 +4046,8 @@ fn test_indirect_call_dispatch_via_ct_print_full() {
         9,
         "one step per instruction: {functions_by_step:?}"
     );
-    let subroutine = functions_by_step[2];
-    let dispatched = functions_by_step[6];
-    assert!(
-        subroutine.starts_with("fn_at_pc_"),
-        "the subroutine: {functions_by_step:?}"
-    );
-    assert!(
-        dispatched.starts_with("fn_at_pc_"),
-        "the dispatch target: {functions_by_step:?}"
-    );
-    assert_ne!(subroutine, dispatched, "two distinct callees");
+    let subroutine = &format!("fn_at_pc_{}", offsets[2]);
+    let dispatched = &format!("fn_at_pc_{}", offsets[6]);
     assert_eq!(
         functions_by_step,
         vec![
@@ -4131,10 +4136,12 @@ fn load_imm_and_jump_indirect_program() -> (Vec<Instruction>, Vec<u32>) {
 #[test]
 fn test_load_imm_and_jump_indirect_emits_call() {
     let (code, jump_table) = load_imm_and_jump_indirect_program();
+    let blob = build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32);
+    let offsets = instruction_offsets(&blob, code.len());
     let (doc, source_path, writer) = record_blob_and_dump_full(
         "test_load_imm_and_jump_indirect_emits_call",
         "load_imm_and_jump_indirect_test",
-        &build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32),
+        &blob,
     );
 
     assert_metadata_program_ends_with(&doc, &source_path);
@@ -4147,11 +4154,8 @@ fn test_load_imm_and_jump_indirect_emits_call() {
         11,
         "one step per executed instruction: {functions_by_step:?}"
     );
-    let subroutine = functions_by_step[2];
-    assert!(
-        subroutine.starts_with("fn_at_pc_"),
-        "the callee: {functions_by_step:?}"
-    );
+    // Both calls reach jt[0]: BB1, which starts at instruction 2.
+    let subroutine = &format!("fn_at_pc_{}", offsets[2]);
     assert_eq!(
         functions_by_step,
         vec![
@@ -4970,22 +4974,25 @@ fn divide_by_zero_emits_program() -> Vec<Instruction> {
 
 #[test]
 fn test_divide_by_zero_emits_io_error() {
+    let code = divide_by_zero_emits_program();
+    let blob = build_blob_with_isa(&code, InstructionSetKind::Latest32);
+    let offsets = instruction_offsets(&blob, code.len());
     let (doc, source_path, writer) = record_blob_and_dump_full(
         "test_divide_by_zero_emits_io_error",
         "divide_by_zero_test",
-        &build_blob_with_isa(
-            &divide_by_zero_emits_program(),
-            InstructionSetKind::Latest32,
-        ),
+        &blob,
     );
     assert_metadata_program_ends_with(&doc, &source_path);
     assert_step_indices_monotonic(&doc);
 
     let event = single_error_event(&doc, "polkavm_divide_by_zero");
     let text = event["text"].as_str().expect("event text");
-    assert!(
-        text.starts_with("step=5 pc=") && text.ends_with(" divisor_reg=A2"),
-        "the event names the fifth step and the zero divisor register; got {text:?}"
+    // The division is instruction 4, at its own code offset.
+    let division_pc = polkavm_common::program::ProgramCounter(offsets[4] as u32);
+    assert_eq!(
+        text,
+        format!("step=5 pc={:?} divisor_reg=A2", Some(division_pc)),
+        "the event names the fifth step, the division's pc and the zero divisor register"
     );
     let steps = step_snapshots(&doc);
     assert_eq!(steps.len(), 6, "one step per instruction");
@@ -5004,6 +5011,76 @@ fn test_divide_by_zero_emits_io_error() {
         i64::from(u32::MAX),
         "execution continues with the RISC-V quotient u32::MAX"
     );
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+}
+
+// misaligned_forms_test: on the 64-bit ISA, each memory form the
+// recorder decodes (direct and indirect loads and stores, from a
+// register and from an immediate), some at addresses that are a multiple
+// of their width and some not. Only the misaligned ones raise the error.
+fn misaligned_forms_program(r: u32) -> Vec<Instruction> {
+    vec![
+        asm::load_imm(A0, r),
+        asm::store_imm_u32(r + 1, 0xAABB_CCDD),
+        asm::store_imm_u8(r + 3, 0x11),
+        asm::store_imm_indirect_u16(A0, 5, 0xBEEF),
+        asm::store_imm_indirect_u64(A0, 8, 0x77),
+        asm::load_imm(A1, 0x0102_0304),
+        asm::store_u64(A1, r + 12),
+        asm::store_indirect_u32(A1, A0, 2),
+        asm::load_u16(A2, r + 1),
+        asm::load_u32(A3, r + 16),
+        asm::ret(),
+    ]
+}
+
+fn assert_misaligned_forms() {
+    let r = rw_data_address();
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_misaligned_access_emits_io_error",
+        "misaligned_forms_test",
+        &build_blob_with_isa(&misaligned_forms_program(r), InstructionSetKind::Latest64),
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+    let steps = step_snapshots(&doc);
+    assert_eq!(steps.len(), 11, "one step per instruction");
+
+    // (instruction index, op, address, width) of each misaligned access.
+    let misaligned = [
+        (1, "store_imm_u32", r + 1, 4),
+        (3, "store_imm_indirect_u16", r + 5, 2),
+        (6, "store_u64", r + 12, 8),
+        (7, "store_indirect_u32", r + 2, 4),
+        (8, "load_u16", r + 1, 2),
+    ];
+    let io = io_events(&doc);
+    let got: Vec<(i64, &str, &str)> = io
+        .iter()
+        .map(|e| {
+            (
+                e["step_id"].as_i64().expect("step_id"),
+                e["metadata"].as_str().unwrap_or(""),
+                e["text"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    let texts: Vec<String> = misaligned
+        .iter()
+        .map(|(i, op, addr, size)| format!("step={} op={op} addr={addr:#x} size={size}", i + 1))
+        .collect();
+    let want: Vec<(i64, &str, &str)> = misaligned
+        .iter()
+        .zip(&texts)
+        .map(|((i, ..), text)| (steps[*i].index, "polkavm_misaligned_access", text.as_str()))
+        .collect();
+    assert_eq!(
+        got, want,
+        "an error for each misaligned access, and only for them"
+    );
+    // The stores ran: r+1 holds 0xDD from the first store, r+2 holds
+    // 0x04 from the last, so the misaligned 2-byte load reads 0x04DD.
+    assert_eq!(steps[9].regs["arg2"], 0x04DD, "the misaligned load ran");
     assert_eq!(writer, BALANCED, "no Return without a matching Call");
 }
 
@@ -5053,6 +5130,10 @@ fn test_misaligned_access_emits_io_error() {
     // 33 22 11 00.
     assert_eq!(steps[3].regs["arg1"], 0x0011_2233, "the unaligned load ran");
     assert_eq!(writer, BALANCED, "no Return without a matching Call");
+
+    // Every memory form: direct, indirect, register and immediate
+    // stores, aligned and not.
+    assert_misaligned_forms();
 }
 
 // sbrk_out_of_bounds_test: grow the heap by 0x1000 bytes with `sbrk`,
@@ -5152,10 +5233,12 @@ fn not_enough_gas_emits_program() -> (Vec<Instruction>, Vec<u32>) {
 fn test_not_enough_gas_emits_io_error_and_balances_return() {
     let _guard = GasLimitGuard::set(40);
     let (code, jump_table) = not_enough_gas_emits_program();
+    let blob = build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32);
+    let offsets = instruction_offsets(&blob, code.len());
     let (doc, source_path, writer) = record_blob_and_dump_full(
         "test_not_enough_gas_emits_io_error_and_balances_return",
         "not_enough_gas_test",
-        &build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32),
+        &blob,
     );
     assert_metadata_program_ends_with(&doc, &source_path);
     assert_step_indices_monotonic(&doc);
@@ -5168,11 +5251,8 @@ fn test_not_enough_gas_emits_io_error_and_balances_return() {
         .unwrap_or_else(|| panic!("the event is exactly `step=<n>`; got {text:?}"));
 
     let steps = step_snapshots(&doc);
-    let looping = steps[1].function.clone();
-    assert!(
-        looping.starts_with("fn_at_pc_"),
-        "the loop runs in the callee: {steps:?}"
-    );
+    // The loop is BB1, which starts at instruction 1.
+    let looping = format!("fn_at_pc_{}", offsets[1]);
     assert!(
         steps.len() > 4,
         "the loop ran several iterations before gas ran out"
@@ -5214,6 +5294,10 @@ fn test_not_enough_gas_emits_io_error_and_balances_return() {
         .count();
     assert_eq!(exits, 3, "the loop, main and <toplevel> each exit");
     assert_eq!(writer, BALANCED, "no Return without a matching Call");
+
+    // Out of gas exactly where a frame starts or ends.
+    drop(_guard);
+    assert_out_of_gas_at_each_frame_boundary();
 }
 
 // ===========================================================================
@@ -5291,7 +5375,8 @@ fn bitwise_exact_program() -> Vec<(Instruction, Expect)> {
         (asm::or_imm(S1, A0, imm), Some(("S1", u(a | imm)))),
         (asm::xor_imm(S1, A0, imm), Some(("S1", u(a ^ imm)))),
     ];
-    for n in [0u32, 4, 16, 31] {
+    // 4 first, so that every shift amount, 0 included, changes A2.
+    for n in [4u32, 0, 16, 31] {
         p.push((
             asm::shift_logical_left_imm_32(T0, A0, n),
             Some(("T0", u(a << n))),
@@ -5423,6 +5508,30 @@ fn test_arith_64_via_ct_print_full() {
 /// positive / negative and INT_MIN / -1.
 const MUL_DIV_PAIRS: [(i32, i32); 4] = [(100, 7), (-100, 7), (100, -7), (i32::MIN, -1)];
 
+/// Each division case reuses A0..A5, and two cases can share an operand
+/// or a result. Loading a value none of them takes into A0..A5 first
+/// makes every write of the case change its register, so each check
+/// proves the instruction wrote it.
+fn mul_div_sentinels() -> Vec<(Instruction, Expect)> {
+    const SENTINEL: u32 = 0x5EED_5EED;
+    [
+        (A0, "arg0"),
+        (A1, "arg1"),
+        (A2, "arg2"),
+        (A3, "arg3"),
+        (A4, "arg4"),
+        (A5, "arg5"),
+    ]
+    .into_iter()
+    .map(|(reg, name)| {
+        (
+            asm::load_imm(reg, SENTINEL),
+            Some((name, i64::from(SENTINEL))),
+        )
+    })
+    .collect()
+}
+
 fn mul_div_exact_program() -> Vec<(Instruction, Expect)> {
     let hi_ss = |a: i32, b: i32| ((i64::from(a) * i64::from(b)) >> 32) as u32;
     let hi_uu = |a: u32, b: u32| ((u64::from(a) * u64::from(b)) >> 32) as u32;
@@ -5455,6 +5564,7 @@ fn mul_div_exact_program() -> Vec<(Instruction, Expect)> {
     ];
     for (n, d) in MUL_DIV_PAIRS {
         let (nu, du) = (n as u32, d as u32);
+        p.extend(mul_div_sentinels());
         p.push((asm::load_imm(A0, nu), Some(("arg0", u(nu)))));
         p.push((asm::load_imm(A1, du), Some(("arg1", u(du)))));
         p.push((asm::div_unsigned_32(A2, A0, A1), Some(("arg2", u(nu / du)))));
@@ -5488,6 +5598,7 @@ fn mul_div_64_program() -> Vec<(Instruction, Expect)> {
         (i64::MIN, -1),
     ] {
         let (nu, du) = (n as u64, d as u64);
+        p.extend(mul_div_sentinels());
         p.push((asm::load_imm64(A0, nu), Some(("arg0", n))));
         p.push((asm::load_imm64(A1, du), Some(("arg1", d))));
         p.push((asm::div_unsigned_64(A2, A0, A1), Some(("arg2", q(nu / du)))));
@@ -5519,7 +5630,8 @@ fn ext_program_32() -> Vec<(Instruction, Expect)> {
         (asm::sign_extend_8(S1, S0), Some(("S1", u(0xFFFF_FF80)))),
         (asm::sign_extend_16(T0, S0), Some(("T0", 0x7F80))),
         (asm::zero_extend_16(T1, S0), Some(("T1", 0x7F80))),
-        (asm::load_imm(T2, 0x7F), Some(("T2", 0x7F))),
+        // In place, on a positive low byte: the bits above it go.
+        (asm::load_imm(T2, 0x17F), Some(("T2", 0x17F))),
         (asm::sign_extend_8(T2, T2), Some(("T2", 0x7F))),
         (asm::ret(), None),
     ]
@@ -5685,6 +5797,7 @@ fn move_reg_and_load_imm_program_64() -> Vec<(Instruction, Expect)> {
             Some(("arg1", i64::from(i32::MIN))),
         ),
         (asm::load_imm(A2, 0xFFFF_FFFF), Some(("arg2", -1))),
+        (asm::load_imm(A3, 0x5EED), Some(("arg3", 0x5EED))),
         (asm::load_imm(A3, 0), Some(("arg3", 0))),
         // load_imm64 takes all 64 bits.
         (
@@ -6013,4 +6126,127 @@ fn test_pallet_revive_cross_contract_call_via_ct_print_full() {
             "dest_ptr=0x5000 value_ptr=0x5100 gas_limit=1000000 input_ptr=0x5200 input_len=64 output_ptr=0x5300",
         )],
     );
+}
+
+// out_of_gas_at_a_frame_boundary_test: main calls a one-instruction
+// callee, then returns through a one-instruction block, so a basic block
+// starts at the call, at the callee's `ret`, at the restore of RA and at
+// main's `ret`. PolkaVM reports a block's first instruction before
+// charging the block's gas, so when the gas runs out there that
+// instruction never ran, and the trace must show neither its Call nor
+// its Return.
+//
+//   BB0  load_imm_and_jump(RA, jt[0], BB1)       call the callee
+//   BB1  ret                                     the callee returns
+//   BB2  (jt[0]) load_imm(RA, host); jump(BB3)   restore RA
+//   BB3  ret                                     main returns to the host
+fn out_of_gas_at_a_frame_boundary_program() -> (Vec<Instruction>, Vec<u32>) {
+    let code = vec![
+        asm::load_imm_and_jump(RA, jump_table_address(0), 1),
+        asm::ret(),
+        asm::load_imm(RA, RETURN_TO_HOST),
+        asm::jump(3),
+        asm::ret(),
+    ];
+    (code, vec![2])
+}
+
+/// The trace's events in order, as `kind function` (steps with their
+/// line, io events with their tag).
+fn event_stream(doc: &serde_json::Value) -> Vec<String> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .map(|e| match e["kind"].as_str().expect("event kind") {
+            "step" => format!("step {}:{}", e["function"].as_str().unwrap(), e["line"]),
+            "io" => format!("io {}", e["metadata"].as_str().unwrap()),
+            kind => format!("{kind} {}", e["function"].as_str().unwrap()),
+        })
+        .collect()
+}
+
+/// For every gas budget from none to enough, record
+/// `out_of_gas_at_a_frame_boundary_test` and assert its exact event
+/// stream: a frame is entered only if its call ran and exits before the
+/// out-of-gas event only if its return ran.
+fn assert_out_of_gas_at_each_frame_boundary() {
+    let (code, jump_table) = out_of_gas_at_a_frame_boundary_program();
+    let blob = build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32);
+    let line: Vec<i64> = instruction_offsets(&blob, code.len())
+        .iter()
+        .map(|o| o + 1)
+        .collect();
+    let callee = format!("fn_at_pc_{}", line[1] - 1);
+    let head = |s: &mut Vec<String>| {
+        s.extend([
+            "call_entry <toplevel>".to_string(),
+            "step <toplevel>:1".to_string(),
+            "call_entry main".to_string(),
+            format!("step main:{}", line[0]),
+        ])
+    };
+    let out_of_gas = "io polkavm_out_of_gas".to_string();
+    let exit = |f: &str| format!("call_exit {f}");
+    let step = |f: &str, i: usize| format!("step {f}:{}", line[i]);
+    let into_callee = [format!("call_entry {callee}"), step(&callee, 1)];
+    let back_in_main = [exit(&callee), step("main", 2)];
+    let mut expected: Vec<Vec<String>> = Vec::new();
+    // gas 0: the call never ran.
+    let mut s = Vec::new();
+    head(&mut s);
+    s.extend([out_of_gas.clone(), exit("main"), exit("<toplevel>")]);
+    expected.push(s);
+    // gas 1: the call ran; the callee's return did not.
+    let mut s = Vec::new();
+    head(&mut s);
+    s.extend(into_callee.clone());
+    s.extend([
+        out_of_gas.clone(),
+        exit(&callee),
+        exit("main"),
+        exit("<toplevel>"),
+    ]);
+    expected.push(s);
+    // gas 2 (and 3): the callee returned; the restore of RA did not run.
+    let mut s = Vec::new();
+    head(&mut s);
+    s.extend(into_callee.clone());
+    s.extend(back_in_main.clone());
+    s.extend([out_of_gas.clone(), exit("main"), exit("<toplevel>")]);
+    expected.push(s);
+    // gas 4 (the restore block costs 2): main's return did not run.
+    let mut s = Vec::new();
+    head(&mut s);
+    s.extend(into_callee.clone());
+    s.extend(back_in_main.clone());
+    s.extend([step("main", 3), step("main", 4)]);
+    s.extend([out_of_gas.clone(), exit("main"), exit("<toplevel>")]);
+    expected.push(s);
+    // gas 5: enough; main returns to the host.
+    let mut s = Vec::new();
+    head(&mut s);
+    s.extend(into_callee);
+    s.extend(back_in_main);
+    s.extend([step("main", 3), step("main", 4)]);
+    s.extend([exit("main"), exit("<toplevel>")]);
+    expected.push(s);
+
+    // A block costs one gas per instruction, charged when it starts.
+    let budgets = [0, 1, 2, 3, 4, 5];
+    let expected_for = [0, 1, 2, 2, 3, 4];
+    for (gas, which) in budgets.into_iter().zip(expected_for) {
+        let want = &expected[which];
+        let _guard = GasLimitGuard::set(gas);
+        let (doc, _, writer) = record_blob_and_dump_full(
+            "test_not_enough_gas_emits_io_error_and_balances_return",
+            "out_of_gas_at_a_frame_boundary_test",
+            &blob,
+        );
+        assert_eq!(&event_stream(&doc), want, "gas {gas}: the event stream");
+        assert_eq!(
+            writer, BALANCED,
+            "gas {gas}: no Return without a matching Call"
+        );
+    }
 }
