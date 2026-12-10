@@ -5037,6 +5037,10 @@ fn division_by_zero_results_program() -> Vec<Instruction> {
         asm::rem_signed_64(S0, A1, A2),
         asm::load_imm(A1, (-10i32) as u32),
         asm::rem_signed_32(S1, A1, A2),
+        // A 32-bit division reads only the divisor's low 32 bits: 1 << 32
+        // divides by zero there.
+        asm::load_imm64(A2, 1 << 32),
+        asm::div_unsigned_32(T0, A1, A2),
         asm::ret(),
     ]
 }
@@ -5056,12 +5060,13 @@ fn assert_division_by_zero_results() {
     assert_eq!(steps.len(), code.len(), "one step per instruction");
 
     // (instruction index, its result at the operation's width)
-    let divisions: [(usize, &str); 5] = [
+    let divisions: [(usize, &str); 6] = [
         (2, "0xffffffff"),
         (3, "0xa"),
         (4, "0xffffffffffffffff"),
         (5, "0xa"),
         (7, "0xfffffff6"),
+        (9, "0xffffffff"),
     ];
     let texts: Vec<String> = divisions
         .iter()
@@ -5097,6 +5102,10 @@ fn assert_division_by_zero_results() {
     assert_eq!(steps[5].regs["arg5"], -1, "div_64 by zero: all ones");
     assert_eq!(steps[6].regs["S0"], 10, "rem_64 by zero: the dividend");
     assert_eq!(steps[8].regs["S1"], -10, "rem_32 by zero: the dividend");
+    assert_eq!(
+        steps[10].regs["T0"], -1,
+        "divu_32 by a divisor whose low 32 bits are zero: all ones"
+    );
     assert_eq!(writer, BALANCED, "no Return without a matching Call");
 }
 

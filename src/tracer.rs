@@ -1635,11 +1635,13 @@ impl PolkaVmTracer {
         // code it is almost always a bug, so the trace raises a
         // `polkavm_divide_by_zero` Error event (from the divisor before
         // the instruction runs) saying execution continued, with the
-        // defined result at the operation's width.
+        // defined result at the operation's width. A 32-bit division
+        // reads only the low 32 bits of its operands, so its divisor is
+        // zero when those are.
         if let Some((dividend, divisor, remainder, wide)) = division_operands(step.instruction)
-            && step.reg(divisor) == 0
+            && step.reg(divisor) & operand_mask(wide) == 0
         {
-            let mask = if wide { u64::MAX } else { u64::from(u32::MAX) };
+            let mask = operand_mask(wide);
             let result = if remainder {
                 step.reg(dividend) & mask
             } else {
@@ -1838,6 +1840,12 @@ fn register_path_with_table(
             err,
         );
     }
+}
+
+/// The bits of a register a 32-bit (`wide == false`) or 64-bit operation
+/// reads and writes.
+fn operand_mask(wide: bool) -> u64 {
+    if wide { u64::MAX } else { u64::from(u32::MAX) }
 }
 
 /// The dividend and divisor registers of a division or remainder, whether
