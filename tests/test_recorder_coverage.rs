@@ -5234,6 +5234,66 @@ fn test_misaligned_access_emits_io_error() {
     // Every memory form: direct, indirect, register and immediate
     // stores, aligned and not.
     assert_misaligned_forms();
+
+    // A misaligned access that also faults says it trapped.
+    assert_misaligned_trapping_access();
+}
+
+// misaligned_trap_test: on the 64-bit ISA, a 4-byte load at an odd
+// address nothing is mapped at. The access is misaligned and faults:
+// the misaligned-access event says it trapped, and the fault follows it
+// at the same step.
+fn misaligned_trap_program() -> Vec<Instruction> {
+    vec![asm::load_u32(A1, 0x10001), asm::ret()]
+}
+
+fn assert_misaligned_trapping_access() {
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_misaligned_access_emits_io_error",
+        "misaligned_trap_test",
+        &build_blob_with_isa(&misaligned_trap_program(), InstructionSetKind::Latest64),
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+    let steps = step_snapshots(&doc);
+    assert_eq!(steps.len(), 1, "execution stops at the faulting load");
+
+    let io = io_events(&doc);
+    let got: Vec<(i64, &str, &str)> = io
+        .iter()
+        .map(|e| {
+            (
+                e["step_id"].as_i64().expect("step_id"),
+                e["metadata"].as_str().unwrap_or(""),
+                e["text"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got.len(),
+        2,
+        "the misaligned access, then the fault; got {got:?}"
+    );
+    assert_eq!(
+        got[0],
+        (
+            steps[0].index,
+            "polkavm_misaligned_access",
+            "step=1 op=load_u32 addr=0x10001 size=4 trapped=true"
+        ),
+        "the misaligned load trapped"
+    );
+    assert_eq!(got[1].0, steps[0].index, "the fault is at the same step");
+    assert_eq!(got[1].1, "polkavm_segfault");
+    assert!(
+        got[1].2.starts_with("step=1 pc=")
+            && got[1]
+                .2
+                .ends_with(" op=load_u32 address=0x10001 access_size=4 write_protected=false"),
+        "the fault names the load and its address; got {:?}",
+        got[1].2
+    );
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
 }
 
 // sbrk_out_of_bounds_test: grow the heap by 0x1000 bytes with `sbrk`,

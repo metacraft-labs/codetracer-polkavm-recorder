@@ -1160,7 +1160,8 @@ impl PolkaVmTracer {
 
             // The effects of the step before, if its instruction ran.
             if let Some((step, transition)) = frames.settle(&interrupt) {
-                self.apply_step_effects(&step, transition, blob_path);
+                let trapped = matches!(interrupt, InterruptKind::Trap | InterruptKind::Segfault(_));
+                self.apply_step_effects(&step, transition, trapped, blob_path);
             }
 
             match interrupt {
@@ -1606,11 +1607,14 @@ impl PolkaVmTracer {
 
     /// Apply the trace effects of a step whose instruction ran: its
     /// frame change (`transition`), and the divide-by-zero and
-    /// misaligned-access events.
+    /// misaligned-access events. `trapped` says the instruction faulted
+    /// (the interrupt after it was a `Trap` or `Segfault`), so execution
+    /// did not continue past it.
     fn apply_step_effects(
         &mut self,
         step: &PendingStep,
         transition: FrameTransition,
+        trapped: bool,
         blob_path: &Path,
     ) {
         match transition {
@@ -1668,7 +1672,9 @@ impl PolkaVmTracer {
         // multiple of its width as a distinct
         // `polkavm_misaligned_access` EventLogKind::Error
         // event. Execution continues — PolkaVM performs the
-        // unaligned access transparently.
+        // unaligned access transparently — unless the access
+        // also faulted (`trapped`), which the fault's own
+        // event then reports at the same step.
         if let Some((op_name, addr, size)) =
             describe_memory_access(step.instruction, |reg| step.reg(reg))
             && size > 1
@@ -1679,7 +1685,7 @@ impl PolkaVmTracer {
                 EventLogKind::Error,
                 "polkavm_misaligned_access",
                 &format!(
-                    "step={} op={op_name} addr={addr:#x} size={size} trapped=false",
+                    "step={} op={op_name} addr={addr:#x} size={size} trapped={trapped}",
                     step.step_count
                 ),
             );
