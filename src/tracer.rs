@@ -1096,6 +1096,10 @@ impl PolkaVmTracer {
                     break;
                 }
                 InterruptKind::Segfault(segfault) => {
+                    // Reachable only with dynamic paging, which the recorder
+                    // leaves off, as pallet-revive does: under static paging an
+                    // out-of-bounds access is a `Trap` (the arm above). The
+                    // payload carries the page PolkaVM reports.
                     TraceWriter::register_special_event(
                         &mut *self.writer,
                         EventLogKind::Error,
