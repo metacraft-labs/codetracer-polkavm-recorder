@@ -24,12 +24,8 @@
 //! `examples/build_flow_test_blob.rs` example.
 //!
 //! Where the recorder's current behaviour deviates from what the spec
-//! ideally wants (e.g. no Call/Return events for in-program subroutine
-//! calls, every register snapshot collapsed into a single `sekDeltaStep`
-//! per source-line transition rather than one variable per change), the
-//! deviation is documented inline as `RECORDER BUG: ...` and a parallel
-//! `#[ignore]`d assertion captures the spec-correct expectation so it
-//! surfaces the moment the recorder catches up.
+//! ideally wants (e.g. no memory decoding into structured values), the
+//! deviation is documented inline as `RECORDER BUG: ...`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -286,7 +282,8 @@ unsafe extern "C" {
 }
 
 /// Record an already-built blob, decode it with `ct-print --full
-/// --strip-paths`, and count its raw Call / Return records.
+/// --strip-paths`, and report whether the writer refused a Return with
+/// no open frame (see `WriterReport`).
 fn record_blob_and_dump_full(
     test_name: &str,
     blob_basename: &str,
@@ -721,16 +718,13 @@ fn test_loop_via_ct_print_full() {
 // nested_calls_test — function calls (3+ deep) via ecalli sequences
 // ===========================================================================
 //
-// The PolkaVM recorder only synthesises Call/Return trace events for
-// `ecalli` host functions; in-program subroutine calls (load_imm_and_jump
-// + jump_indirect) are stepped through but no `call_entry` event is
-// emitted.  RECORDER BUG: see the `#[ignore]` test below for the
-// spec-correct expectation (a 3+ deep in-program call chain should
-// surface as 3 nested `call_entry` events).
+// This test exercises call/return ordering through `ecalli` host
+// functions; in-program subroutine calls (load_imm_and_jump +
+// jump_indirect) are covered by
+// `test_in_program_nested_subroutines_emit_call_events` below.
 //
-// To exercise the >=3-deep call requirement on the *current* recorder
-// we build a program that issues four host calls in sequence (storage
-// get → set → debug_message → caller).  Each ecalli emits one
+// The program issues four host calls in sequence (storage get → set →
+// debug_message → caller).  Each ecalli emits one
 // `call_entry` and one `call_exit`, so the trace contains a 4-call
 // chain that exercises call/return ordering against an exact expected
 // sequence.
@@ -840,10 +834,8 @@ fn test_nested_calls_via_ct_print_full() {
 fn test_in_program_nested_subroutines_emit_call_events() {
     // BB0: setup; load_imm_and_jump(RA=ret_pc, callee_BB)
     // BB1 (callee): some work; jump_indirect(RA, 0)
-    // The current recorder steps both BBs but emits zero call_entry
-    // events.  This `#[ignore]`d test pins the spec-correct
-    // expectation so the moment the recorder gains call-frame
-    // synthesis for in-program control flow, it surfaces.
+    // Each load_imm_and_jump(RA, ...) is an in-program call and must
+    // surface as a call_entry event.
     let code = vec![
         // BB0: outer
         asm::load_imm(A0, 1),
@@ -878,7 +870,9 @@ fn test_in_program_nested_subroutines_emit_call_events() {
 // The PolkaVM recorder snapshots register state per step.  It does
 // **not** decode memory contents into ValueRecord::Sequence /
 // ValueRecord::Struct variants — there is no DWARF type-info pipeline
-// for memory yet.  RECORDER BUG: see the `#[ignore]` test below.
+// for memory yet.  RECORDER BUG; the `args` Sequence of the argument
+// registers is the structured value the recorder surfaces today, pinned
+// by `test_memory_decoded_as_sequence_value_record` below.
 //
 // To exercise the spec's "collections" requirement on the *current*
 // recorder we model a 4-element "array" [1, 2, 3, 4] in registers

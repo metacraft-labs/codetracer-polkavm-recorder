@@ -83,17 +83,19 @@ fn read_guest_utf8(instance: &mut polkavm::RawInstance, ptr: u64, len: u64) -> O
     String::from_utf8(bytes).ok()
 }
 
-/// Shadow call stack for in-program subroutine calls on the bytecode path.
+/// Shadow call stack for in-program subroutine calls, shared by the
+/// bytecode and ELF step loops (through `FrameTracker`).
 ///
 /// PolkaVM has no call or return opcode. A call links a return address
-/// into a register and jumps (`load_imm_and_jump`,
-/// `load_imm_and_jump_indirect`); a return is an indirect jump to that
-/// address (`jump_indirect(RA, 0)`, spelt `ret`). Return addresses are
-/// jump-table addresses, the same values `jump_indirect` computes, so an
-/// indirect jump is a return exactly when its target is the return
-/// address of a frame that is still open. Anything else that jumps
-/// through `RA` is computed dispatch: a call whose return address the
-/// recorder cannot know.
+/// into RA and jumps (`load_imm_and_jump`, `load_imm_and_jump_indirect`);
+/// a return is an indirect jump through RA to that address
+/// (`jump_indirect(RA, 0)`, spelt `ret`). Return addresses are jump-table
+/// addresses, the same values `jump_indirect` computes, so a jump through
+/// RA is a return exactly when its target is the return address of a
+/// frame that is still open. Any other jump through RA is computed
+/// dispatch: a call whose return address the recorder cannot know. An
+/// indirect jump through any other register changes no frame (see
+/// `transition`).
 struct ShadowCallStack {
     /// Return address of each open frame, outermost first. `None` marks
     /// a frame entered by computed dispatch; it closes when control
@@ -1230,10 +1232,9 @@ impl PolkaVmTracer {
                     //     `load_imm_and_jump_indirect(RA, base, ret, off)`
                     //     link `ret` into RA and jump: a call returning
                     //     to `ret`.
-                    //   * an indirect jump whose target is the return
-                    //     address of an open frame returns from that
-                    //     frame (and from any computed-dispatch frames
-                    //     above it).
+                    //   * a `jump_indirect(RA, _)` whose target is the
+                    //     return address of an open frame returns from
+                    //     that frame (and from any frames above it).
                     //   * any other `jump_indirect(RA, _)` jumps to an
                     //     address the program computed into RA: computed
                     //     dispatch, a call. Other indirect jumps (jump
@@ -1279,9 +1280,11 @@ impl PolkaVmTracer {
                     //     when dynamic paging is not enabled — see
                     //     `InterruptKind::Trap` docs).  Emit a dedicated
                     //     `polkavm_segfault` Error special event with
-                    //     the offending effective address, matching the
-                    //     metadata schema of the dynamic-paging
-                    //     Segfault arm above.
+                    //     the offending effective address and access
+                    //     size (`address=`, `access_size=`; the
+                    //     dynamic-paging Segfault arm below reports
+                    //     PolkaVM's `page_address=` and `page_size=`
+                    //     instead).
                     //   * Otherwise, fall back to the generic
                     //     `polkavm_trap` event (e.g. `trap` instruction
                     //     deliberately executed, invalid opcode).
@@ -1564,7 +1567,7 @@ impl PolkaVmTracer {
                     // Reachable only with dynamic paging, which the
                     // recorder leaves off, as pallet-revive does: under
                     // static paging an out-of-bounds access is a `Trap`,
-                    // reported below as `polkavm_segfault` too. The
+                    // reported above as `polkavm_segfault` too. The
                     // payload carries the page PolkaVM reports.
                     TraceWriter::register_special_event(
                         &mut *self.writer,
