@@ -6510,3 +6510,104 @@ fn assert_out_of_gas_at_each_frame_boundary() {
         );
     }
 }
+
+// A call polkavm-linker left un-fused, in a loop: `load_imm(RA, ret)` then
+// a jump to the callee, whose `ret` comes back to `ret`. The pair opens no
+// frame, so the callee's return closes none: the trace keeps main as the
+// only function, however many times the loop runs. With `inlined`, the
+// callee's first instruction sits between the link and the jump, as when
+// the linker inlines a callee's first block into the call site.
+//
+//   BB0  move_reg(S1, RA); load_imm(S0, 1000); jump BB1    save main's RA
+//   BB1  load_imm(RA, jt[0]); [load_imm(A1, 7);] jump BB4  un-fused call
+//   BB2  (jt[0]) add_imm_32(S0, S0, -1); branch S0 != 0 -> BB1
+//   BB3  move_reg(RA, S1); ret                              back to the host
+//   BB4  load_imm(A1, 7); ret                               the callee
+fn unfused_call_loop_program(iterations: u32, inlined: bool) -> (Vec<Instruction>, Vec<u32>) {
+    let mut code = vec![
+        // BB0
+        asm::move_reg(S1, RA),
+        asm::load_imm(S0, iterations),
+        asm::jump(1),
+        // BB1
+        asm::load_imm(RA, jump_table_address(0)),
+    ];
+    if inlined {
+        code.push(asm::load_imm(A1, 7));
+    }
+    code.extend([
+        asm::jump(4),
+        // BB2: jt[0], where each call returns
+        asm::add_imm_32(S0, S0, (-1i32) as u32),
+        asm::branch_not_eq_imm(S0, 0, 1),
+        // BB3
+        asm::move_reg(RA, S1),
+        asm::ret(),
+        // BB4: the callee
+        asm::load_imm(A1, 7),
+        asm::ret(),
+    ]);
+    (code, vec![2])
+}
+
+fn assert_unfused_calls_open_no_frames(test_name: &str, inlined: bool) {
+    let iterations = 1000;
+    let (code, jump_table) = unfused_call_loop_program(iterations, inlined);
+    let blob = build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32);
+    let (doc, source_path, writer) =
+        record_blob_and_dump_full(test_name, "unfused_call_loop_test", &blob);
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+
+    let steps = step_snapshots(&doc);
+    // 3 steps in BB0, 6 per iteration (BB1, BB4, BB2; 7 with the inlined
+    // instruction), 2 in BB3.
+    let per_iteration = if inlined { 7 } else { 6 };
+    assert_eq!(
+        steps.len() as u32,
+        3 + per_iteration * iterations + 2,
+        "one step per instruction run"
+    );
+    assert!(
+        steps.iter().all(|s| s.function == "main"),
+        "every step stays in main: {:?}",
+        steps
+            .iter()
+            .map(|s| s.function.as_str())
+            .find(|f| *f != "main")
+    );
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec!["<toplevel>", "main"],
+        "call_entry sequence"
+    );
+    assert_eq!(
+        doc["counts"]["calls"].as_u64(),
+        Some(2),
+        "counts={}",
+        doc["counts"]
+    );
+    for entry in call_entries(&doc) {
+        assert!(
+            entry["depth"].as_i64().is_some_and(|d| d <= 1),
+            "depth stays bounded: {entry}"
+        );
+    }
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+    assert!(io_events(&doc).is_empty(), "no errors");
+    // The callee ran every time: A1 = 7 once BB4 has run.
+    assert_eq!(steps.last().unwrap().regs["arg1"], 7, "A1 after the callee");
+}
+
+#[test]
+fn test_unfused_calls_open_no_frames() {
+    assert_unfused_calls_open_no_frames("test_unfused_calls_open_no_frames", false);
+}
+
+#[test]
+fn test_unfused_calls_with_an_inlined_first_instruction_open_no_frames() {
+    assert_unfused_calls_open_no_frames(
+        "test_unfused_calls_with_an_inlined_first_instruction_open_no_frames",
+        true,
+    );
+}
