@@ -494,13 +494,18 @@ impl PolkaVmTracer {
 
         // -- 4. Find entry point ---------------------------------------------------------
         // Solidity blobs use `call` (runtime) or `deploy` (constructor) exports;
-        // Rust blobs use `main`.
+        // Rust blobs use `main`. A blob detected as Solidity only by the `.sol`
+        // paths in its line program may export `main` and neither of those: it
+        // runs from `main`.
         let entry_point = if is_solidity {
             module
                 .exports()
                 .find(|export| export == "call" || export == "deploy")
+                .or_else(|| module.exports().find(|export| export == "main"))
                 .map(|e| e.program_counter())
-                .ok_or_else(|| eyre!("no 'call' or 'deploy' export found in Solidity blob"))?
+                .ok_or_else(|| {
+                    eyre!("no 'call', 'deploy' or 'main' export found in Solidity blob")
+                })?
         } else {
             module
                 .exports()

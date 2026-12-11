@@ -1,9 +1,11 @@
 //! Behaviour tests for the Solidity-via-Revive support in `src/solidity.rs`,
-//! through its public API only.
+//! through the crate's public API only.
 //!
 //! * Blob detection: a blob is Solidity when it exports `call` and/or
 //!   `deploy` but not `main`, or when its debug line programs name a `.sol`
-//!   file.
+//!   file. A blob of the second kind that exports `main` and no `call` or
+//!   `deploy` is recorded from `main`; one that exports none of the three is
+//!   refused with an error that names each.
 //! * `parse_resolc_debug_info`: the constructor (`deploy`) and runtime
 //!   (`call`) regions run from their export to the next export, or to the end
 //!   of the address space for the last one, and every instruction the debug
@@ -15,8 +17,10 @@
 //! way `tests/test_path_tables_before_first_mention.rs` does, since
 //! `ProgramBlobBuilder` has no higher-level entry point for them.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use codetracer_trace_reader::ctfs_reader::read_trace_from_ctfs;
+use codetracer_trace_types::TraceLowLevelEvent;
 use polkavm::ProgramBlob;
 use polkavm_common::program::{
     Instruction, InstructionSetKind, LineProgramOp, ProgramCounter, Reg::*,
@@ -27,6 +31,7 @@ use polkavm_common::utils::ArcBytes;
 use polkavm_common::varint::{MAX_VARINT_LENGTH, write_varint};
 use polkavm_common::writer::ProgramBlobBuilder;
 
+use codetracer_polkavm_recorder::recorder;
 use codetracer_polkavm_recorder::solidity::{
     detect_solidity_blob, parse_resolc_debug_info, solidity_ecalli_display_name,
     solidity_host_function_alias,
@@ -97,6 +102,16 @@ fn blob_with_lines(
     source_path: &str,
     lines: &[u32],
 ) -> ProgramBlob {
+    parse(blob_bytes_with_lines(exports, function, source_path, lines))
+}
+
+/// The bytes of [`blob_with_lines`], as the recorder reads them from a file.
+fn blob_bytes_with_lines(
+    exports: &[(u32, &str)],
+    function: &str,
+    source_path: &str,
+    lines: &[u32],
+) -> Vec<u8> {
     let offsets = instruction_offsets();
 
     let mut strings: Vec<u8> = Vec::new();
@@ -134,7 +149,7 @@ fn blob_with_lines(
     builder.add_custom_section(SECTION_OPT_DEBUG_STRINGS, strings);
     builder.add_custom_section(SECTION_OPT_DEBUG_LINE_PROGRAMS, prog);
     builder.add_custom_section(SECTION_OPT_DEBUG_LINE_PROGRAM_RANGES, ranges);
-    parse(builder.into_vec().expect("build blob with debug info"))
+    builder.into_vec().expect("build blob with debug info")
 }
 
 /// The program counter of each export, by name.
@@ -178,6 +193,70 @@ fn a_sol_path_in_the_debug_info_marks_a_solidity_blob() {
     let sol = blob_with_lines(&[(0, "main")], "transfer", "/contracts/Token.sol", &[7]);
     assert!(detect_solidity_blob(&sol));
     assert!(parse_resolc_debug_info(&sol).is_some());
+}
+
+#[test]
+fn a_blob_with_main_and_a_sol_path_is_recorded_from_main() {
+    // The blob above, with no `call` or `deploy` export to start from: it is
+    // recorded from `main`. `main` is the second basic block, whose two
+    // instructions are lines 7 and 8 of the `.sol` file.
+    let lines = [3, 4, 7, 8, 11, 12];
+    let bytes = blob_bytes_with_lines(&[(1, "main")], "transfer", "/contracts/Token.sol", &lines);
+
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let blob_path = tmp.path().join("Token.polkavm");
+    std::fs::write(&blob_path, &bytes).expect("write the blob");
+    let out_dir = tmp.path().join("trace");
+    recorder::record(&blob_path, &out_dir).expect("record a blob that exports `main`");
+
+    let ct = std::fs::read_dir(&out_dir)
+        .expect("read the output directory")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "ct"))
+        .expect("a .ct bundle");
+    let events = read_trace_from_ctfs(&ct).expect("decode the recorded trace");
+
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut functions: Vec<String> = Vec::new();
+    let mut calls: Vec<String> = Vec::new();
+    let mut sol_lines: Vec<i64> = Vec::new();
+    for event in events {
+        match event {
+            TraceLowLevelEvent::Path(p) => paths.push(p),
+            TraceLowLevelEvent::Function(f) => functions.push(f.name),
+            TraceLowLevelEvent::Call(c) => calls.push(functions[c.function_id.0].clone()),
+            TraceLowLevelEvent::Step(s)
+                if paths[s.path_id.0] == Path::new("/contracts/Token.sol") =>
+            {
+                sol_lines.push(s.line.0)
+            }
+            _ => {}
+        }
+    }
+    assert!(calls.iter().any(|name| name == "main"), "calls: {calls:?}");
+    assert_eq!(sol_lines, [7, 8], "the steps in /contracts/Token.sol");
+}
+
+#[test]
+fn a_solidity_blob_with_no_entry_point_names_every_one_it_accepts() {
+    // A `.sol` path makes the blob Solidity, but it exports none of `call`,
+    // `deploy` and `main`: there is nothing to record from, and the error
+    // names each entry point the recorder would have run.
+    let bytes = blob_bytes_with_lines(&[(0, "helper")], "transfer", "/contracts/Token.sol", &[7]);
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let blob_path = tmp.path().join("Token.polkavm");
+    std::fs::write(&blob_path, &bytes).expect("write the blob");
+
+    let error = recorder::record(&blob_path, &tmp.path().join("trace"))
+        .expect_err("a blob with no entry point is not recorded");
+    let error = format!("{error:#}");
+    for entry_point in ["'call'", "'deploy'", "'main'"] {
+        assert!(
+            error.contains(entry_point),
+            "{entry_point} is not named in: {error}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
