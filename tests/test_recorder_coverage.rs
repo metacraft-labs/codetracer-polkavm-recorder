@@ -24,12 +24,8 @@
 //! `examples/build_flow_test_blob.rs` example.
 //!
 //! Where the recorder's current behaviour deviates from what the spec
-//! ideally wants (e.g. no Call/Return events for in-program subroutine
-//! calls, every register snapshot collapsed into a single `sekDeltaStep`
-//! per source-line transition rather than one variable per change), the
-//! deviation is documented inline as `RECORDER BUG: ...` and a parallel
-//! `#[ignore]`d assertion captures the spec-correct expectation so it
-//! surfaces the moment the recorder catches up.
+//! ideally wants (e.g. no memory decoding into structured values), the
+//! deviation is documented inline as `RECORDER BUG; ...`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -81,6 +77,158 @@ fn build_blob_with_isa(code: &[Instruction], isa: InstructionSetKind) -> Vec<u8>
     builder.into_vec().expect("failed to build program blob")
 }
 
+/// Build a blob like `build_blob_with_isa`, with a jump table. Entry `i`
+/// names basic block `jump_table[i]` and is reached by a dynamic jump to
+/// address `(i + 1) * 2` (PolkaVM's `VM_CODE_ADDRESS_ALIGNMENT`): the
+/// return addresses `load_imm_and_jump` links and the targets
+/// `jump_indirect` computes are such addresses.
+fn build_blob_with_jump_table(
+    code: &[Instruction],
+    jump_table: &[u32],
+    isa: InstructionSetKind,
+) -> Vec<u8> {
+    let mut builder = ProgramBlobBuilder::new(isa);
+    builder.set_stack_size(4096);
+    builder.set_rw_data_size(64);
+    builder.add_export_by_basic_block(0, b"main");
+    builder.set_code(code, jump_table);
+    builder.into_vec().expect("failed to build program blob")
+}
+
+/// The dynamic-jump address of jump-table entry `index`.
+const fn jump_table_address(index: u32) -> u32 {
+    (index + 1) * 2
+}
+
+/// The address PolkaVM puts in RA for the entry point: a jump to it
+/// returns to the host (`VM_ADDR_RETURN_TO_HOST`).
+const RETURN_TO_HOST: u32 = 0xFFFF_0000;
+
+/// One step of the trace with its register snapshot, as ct-print decodes
+/// it. Registers are snapshotted *before* the step's instruction runs, so
+/// in straight-line code the effect of the instruction at step `n` shows
+/// in the snapshot of step `n + 1`.
+#[derive(Debug, Clone)]
+struct StepSnapshot {
+    index: i64,
+    line: i64,
+    function: String,
+    regs: std::collections::BTreeMap<String, i64>,
+    args: Option<[i64; 6]>,
+}
+
+/// Every step outside `<toplevel>`, in order, with its registers.
+fn step_snapshots(doc: &serde_json::Value) -> Vec<StepSnapshot> {
+    let mut out = Vec::new();
+    for ev in doc["events"].as_array().expect("events array") {
+        if ev["kind"] != "step" || ev["function"] == "<toplevel>" {
+            continue;
+        }
+        let mut regs = std::collections::BTreeMap::new();
+        let mut args = None;
+        for v in ev["vars"].as_array().expect("step vars array") {
+            let name = v["varname"].as_str().expect("varname str");
+            if name == "args" {
+                let elements = v["value"]["elements"].as_array().expect("args elements");
+                assert_eq!(elements.len(), 6, "args Sequence holds A0..A5");
+                let mut packed = [0i64; 6];
+                for (i, el) in elements.iter().enumerate() {
+                    assert_eq!(el["kind"], "Int", "args[{i}] is an Int; got {el}");
+                    packed[i] = el["i"].as_i64().expect("args element i64");
+                }
+                args = Some(packed);
+                continue;
+            }
+            assert_eq!(
+                v["value"]["kind"], "Int",
+                "register {name} decodes as Int; got {v}"
+            );
+            regs.insert(
+                name.to_string(),
+                v["value"]["i"].as_i64().expect("register value i64"),
+            );
+        }
+        out.push(StepSnapshot {
+            index: ev["step_index"].as_i64().expect("step_index"),
+            line: ev["line"].as_i64().expect("step line"),
+            function: ev["function"].as_str().expect("step function").to_string(),
+            regs,
+            args,
+        });
+    }
+    out
+}
+
+/// Assert a straight-line fixture's exact per-instruction results.
+///
+/// `program[i]` is `(instruction, Some((register, value)))` when the
+/// instruction writes `register` with `value`: the snapshot of the step
+/// after it (step `i + 1`, the next instruction's) must hold exactly that
+/// value. The fixture must run every instruction once, in order, with one
+/// step each, and end with an instruction that writes nothing (`ret`).
+fn assert_straight_line_results(
+    doc: &serde_json::Value,
+    program: &[(Instruction, Option<(&str, i64)>)],
+) {
+    let steps = step_snapshots(doc);
+    assert_eq!(
+        steps.len(),
+        program.len(),
+        "one step per instruction of the straight-line fixture; got {} steps for {} instructions",
+        steps.len(),
+        program.len()
+    );
+    let mut lines: Vec<i64> = steps.iter().map(|s| s.line).collect();
+    lines.dedup();
+    assert_eq!(
+        lines.len(),
+        steps.len(),
+        "every step is at its own line: {lines:?}"
+    );
+    for (i, (instruction, expected)) in program.iter().enumerate() {
+        let Some((reg, value)) = expected else {
+            continue;
+        };
+        let after = steps
+            .get(i + 1)
+            .unwrap_or_else(|| panic!("instruction {i} ({instruction:?}) has no step after it"));
+        assert_eq!(
+            after.regs.get(*reg).copied(),
+            Some(*value),
+            "after instruction {i} ({instruction:?}) {reg} must be exactly {value:#x}; snapshot {:?}",
+            after.regs
+        );
+        // A write the register already held would pass even if the
+        // instruction did nothing: every checked write must change it.
+        assert_ne!(
+            steps[i].regs.get(*reg).copied(),
+            Some(*value),
+            "{reg} already held {value:#x} before instruction {i} ({instruction:?}): \
+             the fixture cannot tell a correct write from none"
+        );
+    }
+}
+
+/// The `io` events of a trace, in order.
+fn io_events(doc: &serde_json::Value) -> Vec<&serde_json::Value> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "io")
+        .collect()
+}
+
+/// The `call_entry` events of a trace, in order.
+fn call_entries(doc: &serde_json::Value) -> Vec<&serde_json::Value> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "call_entry")
+        .collect()
+}
+
 /// Record a programmatic blob into a fresh temp dir, then run
 /// `ct-print --full --strip-paths` and return the decoded JSON.
 fn record_and_dump_full(
@@ -101,16 +249,63 @@ fn record_and_dump_full_with_isa(
     code: &[Instruction],
     isa: InstructionSetKind,
 ) -> (serde_json::Value, PathBuf) {
+    let (doc, path, _) =
+        record_blob_and_dump_full(test_name, blob_basename, &build_blob_with_isa(code, isa));
+    (doc, path)
+}
+
+/// What the trace writer reported about the recorder's Returns.
+///
+/// The CTFS writer keeps Calls and Returns balanced on its own: it closes
+/// frames still open at `close`, and refuses a Return with no open frame,
+/// leaving only a `call stack underflow` notice in its thread-local
+/// `last_error`. So the recorded call tree cannot show a recorder that
+/// returns too often; this notice can. Nor can it show one that returns
+/// too seldom: a frame the writer closes at `close` gets the same record
+/// as a Return the recorder emits at the last step (same exit step, a
+/// `Void` return value), so a count of `call_exit` events checks which
+/// frames were open, not who closed them. The recorder's own closing is
+/// covered by the shadow-call-stack unit tests in `src/tracer.rs`.
+#[derive(Debug, PartialEq, Eq)]
+struct WriterReport {
+    unmatched_return: bool,
+}
+
+/// No Return the recorder wrote lacked a matching Call.
+const BALANCED: WriterReport = WriterReport {
+    unmatched_return: false,
+};
+
+unsafe extern "C" {
+    /// The Nim trace writer's reset of this thread's `last_error`.
+    fn trace_writer_clear_last_error();
+}
+
+/// Record an already-built blob, decode it with `ct-print --full
+/// --strip-paths`, and report whether the writer refused a Return with
+/// no open frame (see `WriterReport`).
+fn record_blob_and_dump_full(
+    test_name: &str,
+    blob_basename: &str,
+    blob: &[u8],
+) -> (serde_json::Value, PathBuf, WriterReport) {
     let ct_print = require_ct_print(test_name);
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let blob_path = tmp.path().join(format!("{blob_basename}.polkavm"));
-    std::fs::write(&blob_path, build_blob_with_isa(code, isa)).expect("write blob");
+    std::fs::write(&blob_path, blob).expect("write blob");
 
     let out_dir = tmp.path().join("traces");
     std::fs::create_dir_all(&out_dir).unwrap();
+    // The writer's `last_error` is per thread and sticky: clear it, so
+    // what it holds after recording is this recording's.
+    unsafe { trace_writer_clear_last_error() };
     codetracer_polkavm_recorder::recorder::record(&blob_path, &out_dir)
         .expect("recorder::record should succeed");
+    let report = WriterReport {
+        unmatched_return: codetracer_trace_writer_nim::last_error()
+            .contains("call stack underflow"),
+    };
 
     let ct_files: Vec<_> = std::fs::read_dir(&out_dir)
         .expect("read out_dir")
@@ -141,7 +336,7 @@ fn record_and_dump_full_with_isa(
     // Keep the temp dir alive until the JSON is parsed, then drop.
     let owned_path = blob_path.clone();
     drop(tmp);
-    (doc, owned_path)
+    (doc, owned_path, report)
 }
 
 /// Assert `metadata.program` ends with the expected source filename.
@@ -523,16 +718,13 @@ fn test_loop_via_ct_print_full() {
 // nested_calls_test — function calls (3+ deep) via ecalli sequences
 // ===========================================================================
 //
-// The PolkaVM recorder only synthesises Call/Return trace events for
-// `ecalli` host functions; in-program subroutine calls (load_imm_and_jump
-// + jump_indirect) are stepped through but no `call_entry` event is
-// emitted.  RECORDER BUG: see the `#[ignore]` test below for the
-// spec-correct expectation (a 3+ deep in-program call chain should
-// surface as 3 nested `call_entry` events).
+// This test exercises call/return ordering through `ecalli` host
+// functions; in-program subroutine calls (load_imm_and_jump +
+// jump_indirect) are covered by
+// `test_in_program_nested_subroutines_emit_call_events` below.
 //
-// To exercise the >=3-deep call requirement on the *current* recorder
-// we build a program that issues four host calls in sequence (storage
-// get → set → debug_message → caller).  Each ecalli emits one
+// The program issues four host calls in sequence (storage get → set →
+// debug_message → caller).  Each ecalli emits one
 // `call_entry` and one `call_exit`, so the trace contains a 4-call
 // chain that exercises call/return ordering against an exact expected
 // sequence.
@@ -642,10 +834,8 @@ fn test_nested_calls_via_ct_print_full() {
 fn test_in_program_nested_subroutines_emit_call_events() {
     // BB0: setup; load_imm_and_jump(RA=ret_pc, callee_BB)
     // BB1 (callee): some work; jump_indirect(RA, 0)
-    // The current recorder steps both BBs but emits zero call_entry
-    // events.  This `#[ignore]`d test pins the spec-correct
-    // expectation so the moment the recorder gains call-frame
-    // synthesis for in-program control flow, it surfaces.
+    // Each load_imm_and_jump(RA, ...) is an in-program call and must
+    // surface as a call_entry event.
     let code = vec![
         // BB0: outer
         asm::load_imm(A0, 1),
@@ -668,8 +858,7 @@ fn test_in_program_nested_subroutines_emit_call_events() {
     assert!(
         calls >= 3,
         "expected >=3 call_entry events for a 3-deep in-program call \
-         chain; got {calls} — this is the recorder bug this ignored \
-         test pins."
+         chain; got {calls}"
     );
 }
 
@@ -680,7 +869,9 @@ fn test_in_program_nested_subroutines_emit_call_events() {
 // The PolkaVM recorder snapshots register state per step.  It does
 // **not** decode memory contents into ValueRecord::Sequence /
 // ValueRecord::Struct variants — there is no DWARF type-info pipeline
-// for memory yet.  RECORDER BUG: see the `#[ignore]` test below.
+// for memory yet.  RECORDER BUG; the `args` Sequence of the argument
+// registers is the structured value the recorder surfaces today, pinned
+// by `test_memory_decoded_as_sequence_value_record` below.
 //
 // To exercise the spec's "collections" requirement on the *current*
 // recorder we model a 4-element "array" [1, 2, 3, 4] in registers
@@ -1164,6 +1355,214 @@ fn branch_family_program() -> Vec<Instruction> {
     ]
 }
 
+/// The code offset of each of the first `count` instructions in `blob`. A
+/// step's line in a blob without debug info is its instruction's offset
+/// plus one.
+fn instruction_offsets(blob: &[u8], count: usize) -> Vec<i64> {
+    let parsed = polkavm_common::program::ProgramBlob::parse(blob.to_vec().into())
+        .expect("parse the fixture blob");
+    let offsets: Vec<i64> = parsed
+        .instructions()
+        .take(count)
+        .map(|i| i64::from(i.offset.0))
+        .collect();
+    assert_eq!(offsets.len(), count, "the blob holds every instruction");
+    offsets
+}
+
+// branch_arms_test: every conditional branch PolkaVM has, once taken and
+// once not taken. Case k is three basic blocks:
+//
+//   3k     load_imm A0, a; load_imm A1, b; branch(A0, A1 or b) -> 3k + 2
+//   3k+1   not taken: load_imm S0, 1000 + k; jump 3k + 3
+//   3k+2   taken:     load_imm S0, 2000 + k; jump 3k + 3
+//
+// and the block after the last case returns. Whether a case's branch is
+// taken comes from Rust's own comparison of the operands, not from
+// PolkaVM. Where signed and unsigned order disagree, the operands are 1
+// and -1, so a branch that compared with the wrong signedness takes the
+// wrong arm.
+#[derive(Debug, Clone, Copy)]
+enum BranchKind {
+    Eq,
+    NotEq,
+    LessUnsigned,
+    LessSigned,
+    GreaterOrEqualUnsigned,
+    GreaterOrEqualSigned,
+    EqImm,
+    NotEqImm,
+    LessUnsignedImm,
+    LessSignedImm,
+    GreaterOrEqualUnsignedImm,
+    GreaterOrEqualSignedImm,
+    LessOrEqualUnsignedImm,
+    LessOrEqualSignedImm,
+    GreaterUnsignedImm,
+    GreaterSignedImm,
+}
+
+const BRANCH_KINDS: [BranchKind; 16] = [
+    BranchKind::Eq,
+    BranchKind::NotEq,
+    BranchKind::LessUnsigned,
+    BranchKind::LessSigned,
+    BranchKind::GreaterOrEqualUnsigned,
+    BranchKind::GreaterOrEqualSigned,
+    BranchKind::EqImm,
+    BranchKind::NotEqImm,
+    BranchKind::LessUnsignedImm,
+    BranchKind::LessSignedImm,
+    BranchKind::GreaterOrEqualUnsignedImm,
+    BranchKind::GreaterOrEqualSignedImm,
+    BranchKind::LessOrEqualUnsignedImm,
+    BranchKind::LessOrEqualSignedImm,
+    BranchKind::GreaterUnsignedImm,
+    BranchKind::GreaterSignedImm,
+];
+
+impl BranchKind {
+    /// The branch comparing A0 with A1 (or, for an `_imm` form, with `b`).
+    fn instruction(self, b: u32, target: u32) -> Instruction {
+        use BranchKind::*;
+        match self {
+            Eq => asm::branch_eq(A0, A1, target),
+            NotEq => asm::branch_not_eq(A0, A1, target),
+            LessUnsigned => asm::branch_less_unsigned(A0, A1, target),
+            LessSigned => asm::branch_less_signed(A0, A1, target),
+            GreaterOrEqualUnsigned => asm::branch_greater_or_equal_unsigned(A0, A1, target),
+            GreaterOrEqualSigned => asm::branch_greater_or_equal_signed(A0, A1, target),
+            EqImm => asm::branch_eq_imm(A0, b, target),
+            NotEqImm => asm::branch_not_eq_imm(A0, b, target),
+            LessUnsignedImm => asm::branch_less_unsigned_imm(A0, b, target),
+            LessSignedImm => asm::branch_less_signed_imm(A0, b, target),
+            GreaterOrEqualUnsignedImm => asm::branch_greater_or_equal_unsigned_imm(A0, b, target),
+            GreaterOrEqualSignedImm => asm::branch_greater_or_equal_signed_imm(A0, b, target),
+            LessOrEqualUnsignedImm => asm::branch_less_or_equal_unsigned_imm(A0, b, target),
+            LessOrEqualSignedImm => asm::branch_less_or_equal_signed_imm(A0, b, target),
+            GreaterUnsignedImm => asm::branch_greater_unsigned_imm(A0, b, target),
+            GreaterSignedImm => asm::branch_greater_signed_imm(A0, b, target),
+        }
+    }
+
+    /// Whether the branch is taken for A0 = `a` and comparand `b`.
+    fn taken(self, a: u32, b: u32) -> bool {
+        use BranchKind::*;
+        let (sa, sb) = (a as i32, b as i32);
+        match self {
+            Eq | EqImm => a == b,
+            NotEq | NotEqImm => a != b,
+            LessUnsigned | LessUnsignedImm => a < b,
+            LessSigned | LessSignedImm => sa < sb,
+            GreaterOrEqualUnsigned | GreaterOrEqualUnsignedImm => a >= b,
+            GreaterOrEqualSigned | GreaterOrEqualSignedImm => sa >= sb,
+            LessOrEqualUnsignedImm => a <= b,
+            LessOrEqualSignedImm => sa <= sb,
+            GreaterUnsignedImm => a > b,
+            GreaterSignedImm => sa > sb,
+        }
+    }
+}
+
+/// Each branch kind twice: with operands that take it, then with
+/// operands that do not.
+fn branch_arm_cases() -> Vec<(BranchKind, u32, u32, bool)> {
+    const MINUS_ONE: u32 = u32::MAX;
+    let pool = [(1, MINUS_ONE), (MINUS_ONE, 1), (7, 7), (7, 8)];
+    let mut cases = Vec::new();
+    for kind in BRANCH_KINDS {
+        for want in [true, false] {
+            let &(a, b) = pool
+                .iter()
+                .find(|&&(a, b)| kind.taken(a, b) == want)
+                .unwrap_or_else(|| panic!("operands that make {kind:?} taken={want}"));
+            cases.push((kind, a, b, want));
+        }
+    }
+    cases
+}
+
+fn branch_arms_program(cases: &[(BranchKind, u32, u32, bool)]) -> Vec<Instruction> {
+    let mut code = Vec::new();
+    for (k, &(kind, a, b, _)) in cases.iter().enumerate() {
+        let k = k as u32;
+        let next = 3 * k + 3;
+        code.extend([
+            asm::load_imm(A0, a),
+            asm::load_imm(A1, b),
+            kind.instruction(b, 3 * k + 2),
+            asm::load_imm(S0, 1000 + k),
+            asm::jump(next),
+            asm::load_imm(S0, 2000 + k),
+            asm::jump(next),
+        ]);
+    }
+    code.push(asm::ret());
+    code
+}
+
+/// Record `branch_arms_test` and assert, for every case, the exact
+/// instructions it ran (as step lines) and the arm's marker in S0.
+fn assert_branch_arms() {
+    let cases = branch_arm_cases();
+    let code = branch_arms_program(&cases);
+    let blob = build_blob_with_isa(&code, InstructionSetKind::Latest32);
+    let offsets = instruction_offsets(&blob, code.len());
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_branch_family_via_ct_print_full",
+        "branch_arms_test",
+        &blob,
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+
+    // The instructions each case runs: its three setup-and-branch
+    // instructions, then the two of the arm the branch picks.
+    let mut ran = Vec::new();
+    for (k, &(_, _, _, taken)) in cases.iter().enumerate() {
+        ran.extend([7 * k, 7 * k + 1, 7 * k + 2]);
+        ran.extend(if taken {
+            [7 * k + 5, 7 * k + 6]
+        } else {
+            [7 * k + 3, 7 * k + 4]
+        });
+    }
+    ran.push(7 * cases.len());
+    let want_lines: Vec<i64> = ran.iter().map(|&i| offsets[i] + 1).collect();
+
+    let steps = step_snapshots(&doc);
+    let lines: Vec<i64> = steps.iter().map(|s| s.line).collect();
+    assert_eq!(
+        lines, want_lines,
+        "step lines: each branch takes exactly the arm Rust's comparison picks"
+    );
+    assert!(
+        steps.iter().all(|s| s.function == "main"),
+        "no branch is a call"
+    );
+    // The marker of the arm a case ran is in S0 at the next case's first
+    // step (and, for the last case, at the final ret).
+    for (k, &(kind, a, b, taken)) in cases.iter().enumerate() {
+        let next_case_step = &steps[5 * (k + 1)];
+        let marker = if taken { 2000 } else { 1000 } + k as i64;
+        assert_eq!(
+            next_case_step.regs["S0"], marker,
+            "case {k}: {kind:?}(A0={a:#x}, {b:#x}) taken={taken}"
+        );
+        assert_eq!(
+            steps[5 * k + 2].regs["arg0"],
+            i64::from(a),
+            "case {k}: A0 at the branch"
+        );
+    }
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec!["<toplevel>", "main"],
+        "a conditional branch is not a call"
+    );
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+}
+
 #[test]
 fn test_branch_family_via_ct_print_full() {
     let (doc, source_path) = record_and_dump_full(
@@ -1272,6 +1671,9 @@ fn test_branch_family_via_ct_print_full() {
             "post-setup args Sequence must be [10, 20, 0, 0, 0, 0]; got {seq:?}"
         );
     }
+
+    // The taken and not-taken arm of every branch kind.
+    assert_branch_arms();
 }
 
 // ===========================================================================
@@ -1594,6 +1996,101 @@ fn stack_frame_program() -> Vec<Instruction> {
     ]
 }
 
+// framed_call_test: the calling-convention pattern compiled code uses.
+// main allocates a 16-byte frame, saves RA and S0 in it, calls a
+// subroutine that clobbers S0, then restores RA and S0 from the frame,
+// frees it and returns to the host.
+//
+//   BB0  load_imm S0, 0x5A5A; add_imm_32 SP, SP, -16;
+//        store_indirect_u32 RA, SP, 12; store_indirect_u32 S0, SP, 8;
+//        load_imm_and_jump RA, jt[0], BB1             call BB1
+//   BB1  load_imm S0, 0xBAD; load_imm A0, 42; ret     the callee
+//   BB2  (jt[0]) load_indirect_i32 RA, SP, 12; load_indirect_i32 S0, SP, 8;
+//        add_imm_32 SP, SP, 16; ret                   epilogue
+fn framed_call_program() -> (Vec<Instruction>, Vec<u32>) {
+    let code = vec![
+        asm::load_imm(S0, 0x5A5A),
+        asm::add_imm_32(SP, SP, (-16i32) as u32),
+        asm::store_indirect_u32(RA, SP, 12),
+        asm::store_indirect_u32(S0, SP, 8),
+        asm::load_imm_and_jump(RA, jump_table_address(0), 1),
+        asm::load_imm(S0, 0xBAD),
+        asm::load_imm(A0, 42),
+        asm::ret(),
+        asm::load_indirect_i32(RA, SP, 12),
+        asm::load_indirect_i32(S0, SP, 8),
+        asm::add_imm_32(SP, SP, 16),
+        asm::ret(),
+    ];
+    (code, vec![2])
+}
+
+/// Record `framed_call_test` and assert SP at every step, the saved
+/// registers' round trip through the frame, and the call frames.
+fn assert_framed_call() {
+    let (code, jump_table) = framed_call_program();
+    let blob = build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32);
+    let offsets = instruction_offsets(&blob, code.len());
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_stack_frame_via_ct_print_full",
+        "framed_call_test",
+        &blob,
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+
+    let steps = step_snapshots(&doc);
+    let lines: Vec<i64> = steps.iter().map(|s| s.line).collect();
+    let want_lines: Vec<i64> = offsets.iter().map(|o| o + 1).collect();
+    assert_eq!(lines, want_lines, "each instruction runs once, in order");
+
+    // SP before each instruction: the frame is live from the store of RA
+    // to the add that frees it.
+    let sp0 = steps[0].regs["SP"];
+    let sp: Vec<i64> = steps.iter().map(|s| s.regs["SP"]).collect();
+    let mut want_sp = vec![sp0; 2];
+    want_sp.extend([sp0 - 16; 9]);
+    want_sp.push(sp0);
+    assert_eq!(sp, want_sp, "SP per step: prologue -16, epilogue +16");
+    assert_eq!(steps[11].regs["SP"], sp0, "the frame is freed: SP is back");
+
+    let callee = format!("fn_at_pc_{}", offsets[5]);
+    let functions: Vec<&str> = steps.iter().map(|s| s.function.as_str()).collect();
+    let mut want_functions = vec!["main"; 5];
+    want_functions.extend([callee.as_str(); 3]);
+    want_functions.extend(["main"; 4]);
+    assert_eq!(functions, want_functions, "steps 5..8 run in the callee");
+
+    let return_to_host = i64::from(RETURN_TO_HOST);
+    assert_eq!(steps[2].regs["RA"], return_to_host, "RA before the call");
+    assert_eq!(
+        steps[5].regs["RA"],
+        i64::from(jump_table_address(0)),
+        "the call links its return address"
+    );
+    assert_eq!(steps[8].regs["S0"], 0xBAD, "the callee clobbered S0");
+    assert_eq!(steps[8].regs["arg0"], 42, "the callee's result");
+    assert_eq!(
+        steps[11].regs["RA"], return_to_host,
+        "RA restored from the frame"
+    );
+    assert_eq!(steps[11].regs["S0"], 0x5A5A, "S0 restored from the frame");
+
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec!["<toplevel>", "main", callee.as_str()],
+        "calls: <toplevel>, main, the subroutine"
+    );
+    let exits = doc["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "call_exit")
+        .count();
+    assert_eq!(exits, 3, "the subroutine, main and <toplevel> each exit");
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+}
+
 #[test]
 fn test_stack_frame_via_ct_print_full() {
     let (doc, source_path) = record_and_dump_full(
@@ -1668,6 +2165,9 @@ fn test_stack_frame_via_ct_print_full() {
         a0.contains(&0xCAFE),
         "arg0 should snapshot 0xCAFE; got {a0:?}"
     );
+
+    // A frame around an in-program call, saving and restoring RA and S0.
+    assert_framed_call();
 }
 
 // ===========================================================================
@@ -2083,6 +2583,16 @@ fn test_bitwise_via_ct_print_full() {
         t0.contains(&shra_rr),
         "T0 should snapshot the reg-reg SHRA result {shra_rr:#x}; got {t0:?}"
     );
+
+    // Exact per-instruction results: every bitwise and shift form, each
+    // shift amount 0, 4, 16 and 31 for the immediate and register forms,
+    // the `_alt` forms, and the 5-bit masking of a register shift amount.
+    record_straight_line(
+        "test_bitwise_via_ct_print_full",
+        "bitwise_exact_test",
+        &bitwise_exact_program(),
+        InstructionSetKind::Latest32,
+    );
 }
 
 // ===========================================================================
@@ -2316,6 +2826,23 @@ fn test_mul_div_via_ct_print_full() {
             "S1 must snapshot divisor {expected:#x}; got {s1:?}"
         );
     }
+
+    // Exact per-instruction results: every multiply form, and each of
+    // div / rem, signed and unsigned, on positive / positive, negative /
+    // positive, positive / negative and INT_MIN / -1, for the 32-bit ISA
+    // and for the 64-bit forms.
+    record_straight_line(
+        "test_mul_div_via_ct_print_full",
+        "mul_div_exact_test",
+        &mul_div_exact_program(),
+        InstructionSetKind::Latest32,
+    );
+    record_straight_line(
+        "test_mul_div_via_ct_print_full",
+        "mul_div_64_test",
+        &mul_div_64_program(),
+        InstructionSetKind::Latest64,
+    );
 }
 
 // ===========================================================================
@@ -2598,9 +3125,10 @@ fn test_sbrk_out_of_bounds_via_ct_print_full() {
         text.starts_with("step="),
         "segfault io event content should start with `step=`; got {text:?}"
     );
-    // The Trap-arm-with-memory-access path emits the canonical
-    // segfault metadata schema: op=, page_address=, page_size=,
-    // write_protected=.  The op for our fixture is `load_u8`, the
+    // The Trap-arm-with-memory-access path emits the segfault metadata
+    // schema: op=, address=, access_size=, write_protected=. (The
+    // dynamic-paging Segfault arm reports PolkaVM's page_address= and
+    // page_size= instead.)  The op for our fixture is `load_u8`, the
     // address is the literal absolute load target 0x4000_0000, and
     // the access size is 1 byte.  write_protected is always false
     // for this synthesised path (we cannot detect that without
@@ -2610,13 +3138,13 @@ fn test_sbrk_out_of_bounds_via_ct_print_full() {
         "segfault io event content should identify the load_u8 op; got {text:?}"
     );
     assert!(
-        text.contains("page_address=0x40000000"),
+        text.contains("address=0x40000000") && !text.contains("page_address="),
         "segfault io event content should carry the literal target address \
-         page_address=0x40000000; got {text:?}"
+         address=0x40000000; got {text:?}"
     );
     assert!(
-        text.contains("page_size=1"),
-        "segfault io event content should carry the access size page_size=1; \
+        text.contains("access_size=1") && !text.contains("page_size="),
+        "segfault io event content should carry the access size access_size=1; \
          got {text:?}"
     );
     assert!(
@@ -2805,6 +3333,16 @@ fn test_pallet_revive_transfer_via_ct_print_full() {
         a2.contains(&0x1100),
         "A2 should snapshot the amount pointer 0x1100; got {a2:?}"
     );
+
+    // The call boundary, exactly: the call record's args and the ecalli
+    // step's registers hold the destination and amount pointers/lengths.
+    let doc = record_host_program(
+        "test_pallet_revive_transfer_via_ct_print_full",
+        "pallet_revive_transfer_test",
+        &pallet_revive_transfer_program(),
+    );
+    assert_host_calls(&doc, &[("seal_transfer", [0x1000, 32, 0x1100, 16, 0, 0])]);
+    assert_host_events(&doc, &[]);
 }
 
 // ===========================================================================
@@ -3335,74 +3873,54 @@ fn test_set_less_than_test_via_ct_print_full() {
 }
 
 // ===========================================================================
-// indirect_call_dispatch_test — pins M11 limitation on jump_indirect(RA)
+// indirect_call_dispatch_test — computed dispatch through RA is a call
 // ===========================================================================
 //
-// RECORDER LIMITATION (M11):  the tracer's `jump_indirect` arm in
-// `src/tracer.rs::run_step_loop` treats EVERY `jump_indirect(RA, _)`
-// instruction as a function return (it emits `register_return`),
-// regardless of whether the value in RA was set up by a real
-// `load_imm_and_jump(RA, ret_pc, callee)` call sequence or by a
-// computed-dispatch pattern (load arbitrary target into RA → jump).
+// PolkaVM has no call or return opcode. A call links a return address
+// into RA and jumps; `ret` is `jump_indirect(RA, 0)`. The recorder keeps a
+// shadow call stack: an indirect jump is a return exactly when its target
+// is the return address of a frame still open, and any other jump through
+// RA is computed dispatch, a call.
 //
-// A correct recorder would distinguish:
-//   * `load_imm_and_jump(RA, ret, target)` followed eventually by
-//     `jump_indirect(RA, _)` ← this RA holds the saved return PC, so
-//     the indirect-jump IS a return.
-//   * Computed dispatch where the program loads an arbitrary target
-//     into RA (e.g. table lookup, function-pointer call) and then
-//     jumps via `jump_indirect(RA, _)` ← this is a CALL, not a return,
-//     because the target is the callee's PC, not a saved return PC.
-//
-// This fixture builds the second pattern: it loads an arbitrary
-// target (the address of an unreachable basic block we'll let trap)
-// into RA via plain `load_imm`, then `jump_indirect(RA, _)`.
-//
-// PIN: today the recorder emits exactly one `register_return` for the
-// computed dispatch (matching the entry-point Call(main)).  A future
-// fix that adds proper computed-call-vs-return disambiguation will
-// instead emit a `register_call` here, and this assertion will need
-// to be updated.  Keeping this strict pin now means the fix is
-// observable the moment it lands.
+// Until that stack existed the recorder treated EVERY `jump_indirect(RA,
+// _)` as a return, so computed dispatch closed the caller's frame instead
+// of opening the callee's. `test_indirect_call_dispatch_pin` keeps the
+// fixture that pinned that limitation and now pins the correct reading.
+
+// The fixture that pinned the limitation: load an arbitrary target into
+// RA with plain `load_imm` (no jump-table entry lives at 0xFFFF_F000) and
+// jump through it.
 fn indirect_call_dispatch_program() -> Vec<Instruction> {
-    // Target: the program contains a `load_imm` then `jump_indirect(RA, 0)`.
-    // RA gets loaded with an arbitrary value (NOT a real ret-PC) — we use
-    // 0xFFFF_F000, which is well outside the program's own code segment,
-    // so the indirect jump leaves the program and PolkaVM finishes.
     vec![
-        // -- 0 -- A0 sentinel so the trace shows we set up state before
-        //          the computed dispatch
+        // -- 0 -- A0 sentinel: state set up before the dispatch.
         asm::load_imm(A0, 0x4242),
-        // -- 1 -- Load an arbitrary target into RA (NOT a real return PC).
-        //          The target points outside the program; the indirect
-        //          jump will land there and PolkaVM will trap or finish.
+        // -- 1 -- An arbitrary target in RA (not a return address).
         asm::load_imm(RA, 0xFFFF_F000),
-        // -- 2 -- Computed dispatch via RA — a future-correct recorder
-        //          would emit register_call here; today it emits
-        //          register_return.
+        // -- 2 -- Computed dispatch via RA: a call. PolkaVM then traps,
+        //          since no code lives at that address.
         asm::jump_indirect(RA, 0),
-        // Dead code — not reached because the indirect jump leaves
-        // the program.
+        // Dead code — not reached.
         asm::load_imm(A0, 0xDEAD),
         asm::ret(),
     ]
 }
 
 #[test]
-fn test_indirect_call_dispatch_test_via_ct_print_full() {
-    let (doc, source_path) = record_and_dump_full(
-        "test_indirect_call_dispatch_test_via_ct_print_full",
+fn test_indirect_call_dispatch_pin() {
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_indirect_call_dispatch_pin",
         "indirect_call_dispatch_test",
-        &indirect_call_dispatch_program(),
+        &build_blob_with_isa(
+            &indirect_call_dispatch_program(),
+            InstructionSetKind::Latest32,
+        ),
     );
 
     assert_metadata_program_ends_with(&doc, &source_path);
     assert_step_indices_monotonic(&doc);
 
-    // The recorder synthesises exactly one Call event for the program
-    // entry-point (`main`).  Today the computed dispatch via RA does
-    // NOT add a second `call_entry` — it triggers the recorder's
-    // jump_indirect(RA, _) arm which emits register_return only.
+    // The dispatch opens a frame for its target; with no code there, the
+    // callee is named by its address.
     let functions: Vec<&str> = doc["functions"]
         .as_array()
         .expect("functions array")
@@ -3411,89 +3929,257 @@ fn test_indirect_call_dispatch_test_via_ct_print_full() {
         .collect();
     assert_eq!(
         functions,
-        vec!["<toplevel>", "main"],
-        "indirect_call_dispatch_test must register only the entry-point \
-         `main`; got {:?}",
-        functions
-    );
-
-    let counts = &doc["counts"];
-    // CURRENT (incorrect) behaviour: the jump_indirect(RA, _) arm emits
-    // ONLY `register_return` for the computed dispatch — no extra call.
-    // A future correct recorder would emit `register_call` here, raising
-    // the call count to 2 and the call_entry sequence to `main` +
-    // `<computed-target>`.  This pin is intentionally strict so that
-    // future fix surfaces immediately.
-    //
-    // M11 LIMITATION: the recorder cannot tell the difference between
-    // a real return (RA set up by a `load_imm_and_jump`) and a computed
-    // call (RA loaded with an arbitrary target via `load_imm` etc.).
-    // See `src/tracer.rs::run_step_loop` jump_indirect arm.
-    assert_eq!(
-        counts["calls"].as_u64(),
-        Some(2),
-        "M11 LIMITATION: only the entry-point Call(main) surfaces — the \
-         computed dispatch via RA is misclassified as register_return; \
-         a future recorder fix that adds proper call-vs-return \
-         disambiguation will raise this to 2 and break this pin; counts={counts}"
+        vec!["<toplevel>", "main", "fn_at_addr_0xfffff000"],
+        "the computed dispatch is a call to its target"
     );
     assert_eq!(
         observed_call_sequence(&doc),
-        vec!["<toplevel>".to_string(), "main".to_string()],
-        "M11 LIMITATION: call_entry sequence is just [main]; the computed \
-         dispatch should add a second entry once the recorder supports \
-         computed-call detection"
+        vec!["<toplevel>", "main", "fn_at_addr_0xfffff000"],
+        "call_entry sequence: <toplevel>, main, the dispatch target"
     );
-
-    // Count the call_exit events: this program produces exactly ONE
-    // call_entry (the entry-point `main`) but TWO `register_return`
-    // calls in the recorder — one from the jump_indirect(RA, _) arm
-    // (the M11 misclassification: it treats the computed dispatch as
-    // a return), and one from the Trap arm that fires when PolkaVM
-    // lands at the unmapped 0xFFFF_F000 target.  ct-print --full
-    // surfaces both as `call_exit` events in the events stream.
-    //
-    // (Empirically observed: ct-print emits exactly one synthetic
-    // `call_exit` here — the writer / ct-print pipeline collapses
-    // unbalanced returns onto the outermost frame.  The load-bearing
-    // pin is the call_entry count + the dead-code invariant + the
-    // single-`main` functions table.)
-    let events = doc["events"].as_array().expect("events array");
-    let call_exits: usize = events.iter().filter(|e| e["kind"] == "call_exit").count();
-    let call_entries: usize = events.iter().filter(|e| e["kind"] == "call_entry").count();
+    let entries = call_entries(&doc);
     assert_eq!(
-        call_entries, 2,
-        "expected exactly 2 call_entry events (<toplevel> + the entry-point Call); got {call_entries}"
+        entries[2]["depth"].as_i64(),
+        Some(2),
+        "the dispatch target runs inside main"
     );
     assert_eq!(
-        call_exits, 2,
-        "expected exactly 2 call_exit events (ct-print collapses the multiple \
-         register_return invocations from the M11 misclassification + \
-         Trap arm onto the <toplevel> + entry-point frame exits); got {call_exits}"
+        entries[2]["parent_call_key"], entries[1]["call_key"],
+        "main is the dispatch target's caller"
+    );
+    assert_eq!(
+        doc["counts"]["calls"].as_u64(),
+        Some(3),
+        "counts={}",
+        doc["counts"]
     );
 
-    // The pre-dispatch sentinel must surface in A0 — proves the
-    // recorder stepped through the load_imm(A0, 0x4242) before the
-    // computed dispatch.
+    // The jump traps; the trap closes every open frame exactly once.
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+    let exits = doc["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "call_exit")
+        .count();
+    assert_eq!(exits, 3, "three frames exit");
+    let io = io_events(&doc);
+    assert_eq!(io.len(), 1, "exactly one io event, the trap");
+    assert_eq!(io[0]["io_kind"], "Error");
+    assert_eq!(io[0]["metadata"], "polkavm_trap");
+
+    // The pre-dispatch sentinel surfaces; the dead code does not.
     let a0 = values_for(&doc, "arg0");
     assert!(
         a0.contains(&0x4242),
-        "A0 should snapshot the pre-dispatch sentinel 0x4242; got {a0:?}"
+        "A0 = 0x4242 before the dispatch; got {a0:?}"
     );
-    // The dead-code sentinel (after the indirect jump) must NOT surface.
     assert!(
         !a0.contains(&0xDEAD),
-        "A0 must NOT snapshot the post-dispatch dead-code sentinel \
-         0xDEAD — control flow continued past the indirect jump; got {a0:?}"
+        "dead code after the dispatch ran; A0 = {a0:?}"
     );
-
-    // RA must surface the computed dispatch target 0xFFFF_F000 — the
-    // step before the jump.
     let ra = values_for(&doc, "RA");
     assert!(
         ra.contains(&0xFFFF_F000),
-        "RA should snapshot the computed dispatch target 0xFFFF_F000; got {ra:?}"
+        "RA holds the dispatch target; got {ra:?}"
     );
+}
+
+// A real call and return, then computed dispatch to code that exists.
+//
+//   BB0  load_imm(A0, 0x4242); load_imm_and_jump(RA, jt[0], BB1)  call BB1
+//   BB1  load_imm(A1, 7); ret                                     returns to jt[0]
+//   BB2  (jt[0]) load_imm(RA, jt[1]); jump_indirect(RA, 0)        dispatch to BB3
+//   BB3  (jt[1]) load_imm(A2, 9); load_imm(RA, host); ret        back to the host
+//
+// The `ret` in BB1 jumps to the return address the call linked: a return.
+// The jump in BB2 goes through RA to an address no open frame returns to:
+// a call, not a return. The last `ret` goes to main's return address, the
+// host: it closes the dispatch target's frame and main's.
+fn indirect_call_and_dispatch_program() -> (Vec<Instruction>, Vec<u32>) {
+    let code = vec![
+        // BB0
+        asm::load_imm(A0, 0x4242),
+        asm::load_imm_and_jump(RA, jump_table_address(0), 1),
+        // BB1: the directly called subroutine
+        asm::load_imm(A1, 7),
+        asm::ret(),
+        // BB2: jt[0], where the call returns
+        asm::load_imm(RA, jump_table_address(1)),
+        asm::jump_indirect(RA, 0),
+        // BB3: jt[1], the dispatch target
+        asm::load_imm(A2, 9),
+        asm::load_imm(RA, RETURN_TO_HOST),
+        asm::ret(),
+    ];
+    (code, vec![2, 3])
+}
+
+#[test]
+fn test_indirect_call_dispatch_via_ct_print_full() {
+    let (code, jump_table) = indirect_call_and_dispatch_program();
+    let blob = build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32);
+    let offsets = instruction_offsets(&blob, code.len());
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_indirect_call_dispatch_via_ct_print_full",
+        "indirect_call_dispatch_test",
+        &blob,
+    );
+
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+
+    // Steps run in main, the subroutine, main again, then the dispatch
+    // target. A callee is named by the code offset it starts at, whether
+    // it is called directly (BB1, instruction 2) or reached through the
+    // jump table (BB3, instruction 6).
+    let steps = step_snapshots(&doc);
+    let functions_by_step: Vec<&str> = steps.iter().map(|s| s.function.as_str()).collect();
+    assert_eq!(
+        functions_by_step.len(),
+        9,
+        "one step per instruction: {functions_by_step:?}"
+    );
+    let subroutine = &format!("fn_at_pc_{}", offsets[2]);
+    let dispatched = &format!("fn_at_pc_{}", offsets[6]);
+    assert_eq!(
+        functions_by_step,
+        vec![
+            "main", "main", subroutine, subroutine, "main", "main", dispatched, dispatched,
+            dispatched,
+        ],
+        "the call returns to main and the dispatch enters its target"
+    );
+
+    // Calls: <toplevel>, main, the subroutine, the dispatch target — the
+    // dispatch is a call (not a return), and a sibling of the subroutine.
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec!["<toplevel>", "main", subroutine, dispatched],
+        "call_entry sequence"
+    );
+    let entries = call_entries(&doc);
+    for callee in &entries[2..] {
+        assert_eq!(
+            callee["depth"].as_i64(),
+            Some(2),
+            "callees run inside main: {callee}"
+        );
+        assert_eq!(
+            callee["parent_call_key"], entries[1]["call_key"],
+            "main is the caller: {callee}"
+        );
+    }
+    assert_eq!(
+        doc["counts"]["calls"].as_u64(),
+        Some(4),
+        "counts={}",
+        doc["counts"]
+    );
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+    assert!(io_events(&doc).is_empty(), "no errors");
+
+    // The work in each callee happened: A1 = 7 after the subroutine, A2 = 9
+    // after the dispatch target's first instruction.
+    assert_eq!(
+        steps[3].regs["arg1"], 7,
+        "A1 after the subroutine's load_imm"
+    );
+    assert_eq!(
+        steps[7].regs["arg2"], 9,
+        "A2 after the dispatch target's load_imm"
+    );
+    assert_eq!(
+        steps[5].regs["RA"],
+        i64::from(jump_table_address(1)),
+        "RA holds the computed dispatch target at the jump"
+    );
+}
+
+// `load_imm_and_jump_indirect(ra, base, value, offset)` links `value`
+// into `ra` and jumps to `base + offset`: an indirect call. Called twice
+// here, once through T0 and once with RA itself as the base, where the
+// target must be read from RA before the return address replaces it.
+//
+//   BB0  load_imm(T0, jt[0]); load_imm_and_jump_indirect(RA, T0, jt[1], 0)
+//   BB1  (jt[0]) add_imm_32(A1, A1, 1); ret
+//   BB2  (jt[1]) load_imm(RA, jt[0]); load_imm_and_jump_indirect(RA, RA, jt[2], 0)
+//   BB3  (jt[2]) load_imm(A2, 0x88); load_imm(RA, host); ret
+//
+// The second call overwrote main's link, so BB3 reloads the host address
+// before its `ret`, which then returns from main.
+fn load_imm_and_jump_indirect_program() -> (Vec<Instruction>, Vec<u32>) {
+    let code = vec![
+        // BB0
+        asm::load_imm(T0, jump_table_address(0)),
+        asm::load_imm_and_jump_indirect(RA, T0, jump_table_address(1), 0),
+        // BB1: jt[0], the subroutine
+        asm::add_imm_32(A1, A1, 1),
+        asm::ret(),
+        // BB2: jt[1]
+        asm::load_imm(RA, jump_table_address(0)),
+        asm::load_imm_and_jump_indirect(RA, RA, jump_table_address(2), 0),
+        // BB3: jt[2]
+        asm::load_imm(A2, 0x88),
+        asm::load_imm(RA, RETURN_TO_HOST),
+        asm::ret(),
+    ];
+    (code, vec![1, 2, 3])
+}
+
+#[test]
+fn test_load_imm_and_jump_indirect_emits_call() {
+    let (code, jump_table) = load_imm_and_jump_indirect_program();
+    let blob = build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32);
+    let offsets = instruction_offsets(&blob, code.len());
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_load_imm_and_jump_indirect_emits_call",
+        "load_imm_and_jump_indirect_test",
+        &blob,
+    );
+
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+
+    let steps = step_snapshots(&doc);
+    let functions_by_step: Vec<&str> = steps.iter().map(|s| s.function.as_str()).collect();
+    assert_eq!(
+        functions_by_step.len(),
+        11,
+        "one step per executed instruction: {functions_by_step:?}"
+    );
+    // Both calls reach jt[0]: BB1, which starts at instruction 2.
+    let subroutine = &format!("fn_at_pc_{}", offsets[2]);
+    assert_eq!(
+        functions_by_step,
+        vec![
+            "main", "main", subroutine, subroutine, "main", "main", subroutine, subroutine, "main",
+            "main", "main",
+        ],
+        "both indirect calls enter the subroutine and return to main"
+    );
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec!["<toplevel>", "main", subroutine, subroutine],
+        "each load_imm_and_jump_indirect is a call"
+    );
+    let entries = call_entries(&doc);
+    for callee in &entries[2..] {
+        assert_eq!(
+            callee["depth"].as_i64(),
+            Some(2),
+            "callee runs inside main: {callee}"
+        );
+        assert_eq!(
+            callee["parent_call_key"], entries[1]["call_key"],
+            "main is the caller"
+        );
+    }
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+    assert!(io_events(&doc).is_empty(), "no errors");
+    assert_eq!(steps[4].regs["arg1"], 1, "A1 after the first call");
+    assert_eq!(steps[8].regs["arg1"], 2, "A1 after the second call");
+    assert_eq!(steps[9].regs["arg2"], 0x88, "A2 after the last load_imm");
 }
 
 // ===========================================================================
@@ -4233,5 +4919,1695 @@ fn test_move_reg_and_load_imm_test_via_ct_print_full() {
         args_seqs, expected_args,
         "synthetic `args` Sequence must transition through the EXACT \
          per-step register-file snapshot capturing every move/load step"
+    );
+}
+
+// ===========================================================================
+// Error paths: each surfaces as exactly one EventLogKind::Error io event
+// whose metadata tag names the failure, at the step that failed, and the
+// trace's Calls and Returns still balance.
+// ===========================================================================
+
+/// The single io event of a trace, asserted to be an Error tagged `tag`.
+fn single_error_event<'a>(doc: &'a serde_json::Value, tag: &str) -> &'a serde_json::Value {
+    let io = io_events(doc);
+    assert_eq!(io.len(), 1, "exactly one io event; got {io:?}");
+    assert_eq!(
+        doc["counts"]["io_events"].as_u64(),
+        Some(1),
+        "counts={}",
+        doc["counts"]
+    );
+    assert_eq!(
+        io[0]["io_kind"], "Error",
+        "the event is an Error: {}",
+        io[0]
+    );
+    assert_eq!(
+        io[0]["metadata"], tag,
+        "the event's tag names the failure: {}",
+        io[0]
+    );
+    io[0]
+}
+
+// divide_by_zero_test: `div_unsigned(A0, A1, A2)` with A2 = 0, after a
+// division by a non-zero divisor that must raise nothing. PolkaVM follows
+// RISC-V here and does not trap: the quotient is u32::MAX. The recorder
+// raises the error itself, before the instruction runs.
+fn divide_by_zero_emits_program() -> Vec<Instruction> {
+    vec![
+        asm::load_imm(A1, 10),
+        asm::load_imm(A3, 5),
+        asm::div_unsigned_32(A4, A1, A3),
+        asm::load_imm(A2, 0),
+        asm::div_unsigned_32(A0, A1, A2),
+        asm::ret(),
+    ]
+}
+
+#[test]
+fn test_divide_by_zero_emits_io_error() {
+    let code = divide_by_zero_emits_program();
+    let blob = build_blob_with_isa(&code, InstructionSetKind::Latest32);
+    let offsets = instruction_offsets(&blob, code.len());
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_divide_by_zero_emits_io_error",
+        "divide_by_zero_test",
+        &blob,
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+
+    let event = single_error_event(&doc, "polkavm_divide_by_zero");
+    let text = event["text"].as_str().expect("event text");
+    // The division is instruction 4, at its own code offset.
+    let division_pc = polkavm_common::program::ProgramCounter(offsets[4] as u32);
+    assert_eq!(
+        text,
+        format!(
+            "step=5 pc={:?} divisor_reg=A2 trapped=false result=0xffffffff",
+            Some(division_pc)
+        ),
+        "the event names the fifth step, the division's pc and the zero divisor register"
+    );
+    let steps = step_snapshots(&doc);
+    assert_eq!(steps.len(), 6, "one step per instruction");
+    assert_eq!(
+        event["step_id"].as_i64(),
+        Some(steps[4].index),
+        "the error is raised at the zero division's step"
+    );
+    assert_eq!(steps[3].regs["arg4"], 2, "10 / 5 = 2, with no error");
+    assert_eq!(
+        steps[4].regs["arg2"], 0,
+        "the divisor is zero at the division"
+    );
+    assert_eq!(
+        steps[5].regs["arg0"],
+        i64::from(u32::MAX),
+        "execution continues with the RISC-V quotient u32::MAX"
+    );
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+
+    // Every division form by zero: its defined result, in the register
+    // and in the event.
+    assert_division_by_zero_results();
+}
+
+// division_by_zero_results_test: on the 64-bit ISA, a division and a
+// remainder by zero at each width. RISC-V's M extension, which PolkaVM
+// follows, defines them: a quotient of all ones and a remainder equal to
+// the dividend. Execution continues; each event says so and gives the
+// result at the operation's width.
+fn division_by_zero_results_program() -> Vec<Instruction> {
+    vec![
+        asm::load_imm(A1, 10),
+        asm::load_imm(A2, 0),
+        asm::div_unsigned_32(A3, A1, A2),
+        asm::rem_unsigned_32(A4, A1, A2),
+        asm::div_signed_64(A5, A1, A2),
+        asm::rem_signed_64(S0, A1, A2),
+        asm::load_imm(A1, (-10i32) as u32),
+        asm::rem_signed_32(S1, A1, A2),
+        // A 32-bit division reads only the divisor's low 32 bits: 1 << 32
+        // divides by zero there.
+        asm::load_imm64(A2, 1 << 32),
+        asm::div_unsigned_32(T0, A1, A2),
+        // A 64-bit division still reads the whole register: no error.
+        asm::div_unsigned_64(T1, A1, A2),
+        asm::ret(),
+    ]
+}
+
+fn assert_division_by_zero_results() {
+    let code = division_by_zero_results_program();
+    let blob = build_blob_with_isa(&code, InstructionSetKind::Latest64);
+    let offsets = instruction_offsets(&blob, code.len());
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_divide_by_zero_emits_io_error",
+        "division_by_zero_results_test",
+        &blob,
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+    let steps = step_snapshots(&doc);
+    assert_eq!(steps.len(), code.len(), "one step per instruction");
+
+    // (instruction index, its result at the operation's width)
+    let divisions: [(usize, &str); 6] = [
+        (2, "0xffffffff"),
+        (3, "0xa"),
+        (4, "0xffffffffffffffff"),
+        (5, "0xa"),
+        (7, "0xfffffff6"),
+        (9, "0xffffffff"),
+    ];
+    let texts: Vec<String> = divisions
+        .iter()
+        .map(|(i, result)| {
+            let pc = polkavm_common::program::ProgramCounter(offsets[*i] as u32);
+            format!(
+                "step={} pc={:?} divisor_reg=A2 trapped=false result={result}",
+                i + 1,
+                Some(pc)
+            )
+        })
+        .collect();
+    let want: Vec<(i64, &str, &str)> = divisions
+        .iter()
+        .zip(&texts)
+        .map(|((i, _), text)| (steps[*i].index, "polkavm_divide_by_zero", text.as_str()))
+        .collect();
+    let got: Vec<(i64, &str, &str)> = io_events(&doc)
+        .iter()
+        .map(|e| {
+            (
+                e["step_id"].as_i64().expect("step_id"),
+                e["metadata"].as_str().unwrap_or(""),
+                e["text"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(got, want, "one error per division by zero, with its result");
+    // The registers hold the same results; a 32-bit result is
+    // sign-extended into its 64-bit register.
+    assert_eq!(steps[3].regs["arg3"], -1, "divu_32 by zero: all ones");
+    assert_eq!(steps[4].regs["arg4"], 10, "remu_32 by zero: the dividend");
+    assert_eq!(steps[5].regs["arg5"], -1, "div_64 by zero: all ones");
+    assert_eq!(steps[6].regs["S0"], 10, "rem_64 by zero: the dividend");
+    assert_eq!(steps[8].regs["S1"], -10, "rem_32 by zero: the dividend");
+    assert_eq!(
+        steps[10].regs["T0"], -1,
+        "divu_32 by a divisor whose low 32 bits are zero: all ones"
+    );
+    assert_eq!(
+        steps[11].regs["T1"], 0xFFFF_FFFF,
+        "divu_64 by 1 << 32 is no division by zero"
+    );
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+}
+
+// misaligned_forms_test: on the 64-bit ISA, each memory form the
+// recorder decodes (direct and indirect loads and stores, from a
+// register and from an immediate), some at addresses that are a multiple
+// of their width and some not. Only the misaligned ones raise the error.
+fn misaligned_forms_program(r: u32) -> Vec<Instruction> {
+    vec![
+        asm::load_imm(A0, r),
+        asm::store_imm_u32(r + 1, 0xAABB_CCDD),
+        asm::store_imm_u8(r + 3, 0x11),
+        asm::store_imm_indirect_u16(A0, 5, 0xBEEF),
+        asm::store_imm_indirect_u64(A0, 8, 0x77),
+        asm::load_imm(A1, 0x0102_0304),
+        asm::store_u64(A1, r + 12),
+        asm::store_indirect_u32(A1, A0, 2),
+        asm::load_u16(A2, r + 1),
+        asm::load_u32(A3, r + 16),
+        asm::ret(),
+    ]
+}
+
+fn assert_misaligned_forms() {
+    let r = rw_data_address();
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_misaligned_access_emits_io_error",
+        "misaligned_forms_test",
+        &build_blob_with_isa(&misaligned_forms_program(r), InstructionSetKind::Latest64),
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+    let steps = step_snapshots(&doc);
+    assert_eq!(steps.len(), 11, "one step per instruction");
+
+    // (instruction index, op, address, width) of each misaligned access.
+    let misaligned = [
+        (1, "store_imm_u32", r + 1, 4),
+        (3, "store_imm_indirect_u16", r + 5, 2),
+        (6, "store_u64", r + 12, 8),
+        (7, "store_indirect_u32", r + 2, 4),
+        (8, "load_u16", r + 1, 2),
+    ];
+    let io = io_events(&doc);
+    let got: Vec<(i64, &str, &str)> = io
+        .iter()
+        .map(|e| {
+            (
+                e["step_id"].as_i64().expect("step_id"),
+                e["metadata"].as_str().unwrap_or(""),
+                e["text"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    let texts: Vec<String> = misaligned
+        .iter()
+        .map(|(i, op, addr, size)| {
+            format!(
+                "step={} op={op} addr={addr:#x} size={size} trapped=false",
+                i + 1
+            )
+        })
+        .collect();
+    let want: Vec<(i64, &str, &str)> = misaligned
+        .iter()
+        .zip(&texts)
+        .map(|((i, ..), text)| (steps[*i].index, "polkavm_misaligned_access", text.as_str()))
+        .collect();
+    assert_eq!(
+        got, want,
+        "an error for each misaligned access, and only for them"
+    );
+    // The stores ran: r+1 holds 0xDD from the first store, r+2 holds
+    // 0x04 from the last, so the misaligned 2-byte load reads 0x04DD.
+    assert_eq!(steps[9].regs["arg2"], 0x04DD, "the misaligned load ran");
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+}
+
+// misaligned_access_test: on the 64-bit ISA (which has `load_u32`), a
+// 4-byte aligned store, then a 4-byte load at an odd address. PolkaVM
+// performs the unaligned load; the recorder raises the error for it, and
+// only for it. The address is PolkaVM's 32-bit one: SP - 7 wraps within
+// 32 bits rather than carrying into bit 32.
+fn misaligned_access_emits_program() -> Vec<Instruction> {
+    vec![
+        asm::load_imm(A0, 0x1122_3344),
+        asm::store_indirect_u32(A0, SP, (-8i32) as u32),
+        asm::load_indirect_u32(A1, SP, (-7i32) as u32),
+        asm::ret(),
+    ]
+}
+
+#[test]
+fn test_misaligned_access_emits_io_error() {
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_misaligned_access_emits_io_error",
+        "misaligned_access_test",
+        &build_blob_with_isa(
+            &misaligned_access_emits_program(),
+            InstructionSetKind::Latest64,
+        ),
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+
+    let steps = step_snapshots(&doc);
+    assert_eq!(steps.len(), 4, "one step per instruction");
+    let sp = steps[2].regs["SP"];
+    let addr = (sp as u32).wrapping_sub(7);
+    let event = single_error_event(&doc, "polkavm_misaligned_access");
+    assert_eq!(
+        event["text"].as_str(),
+        Some(format!("step=3 op=load_indirect_u32 addr={addr:#x} size=4 trapped=false").as_str()),
+        "the event names the load, its 32-bit address and its width"
+    );
+    assert_eq!(
+        event["step_id"].as_i64(),
+        Some(steps[2].index),
+        "raised at the load's step"
+    );
+    // Bytes SP-8.. hold 44 33 22 11 00: the unaligned load at SP-7 reads
+    // 33 22 11 00.
+    assert_eq!(steps[3].regs["arg1"], 0x0011_2233, "the unaligned load ran");
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+
+    // Every memory form: direct, indirect, register and immediate
+    // stores, aligned and not.
+    assert_misaligned_forms();
+
+    // A misaligned access that also faults says it trapped.
+    assert_misaligned_trapping_access();
+
+    // Every decoded form wider than a byte, misaligned.
+    assert_misaligned_every_form();
+}
+
+// misaligned_every_form_test: on the 64-bit ISA, every load and store
+// form the recorder decodes that is wider than a byte (direct and
+// indirect; register, immediate-value and load forms), each at an
+// address one past a multiple of its width. Each raises the error.
+fn misaligned_every_form_program(r: u32) -> Vec<(Instruction, &'static str, u32)> {
+    let a = r + 1;
+    vec![
+        (asm::load_u16(A1, a), "load_u16", 2),
+        (asm::load_i16(A1, a), "load_i16", 2),
+        (asm::load_u32(A1, a), "load_u32", 4),
+        (asm::load_i32(A1, a), "load_i32", 4),
+        (asm::load_u64(A1, a), "load_u64", 8),
+        (asm::store_u16(A1, a), "store_u16", 2),
+        (asm::store_u32(A1, a), "store_u32", 4),
+        (asm::store_u64(A1, a), "store_u64", 8),
+        (asm::store_imm_u16(a, 1), "store_imm_u16", 2),
+        (asm::store_imm_u32(a, 1), "store_imm_u32", 4),
+        (asm::store_imm_u64(a, 1), "store_imm_u64", 8),
+        (asm::load_indirect_u16(A1, A0, 1), "load_indirect_u16", 2),
+        (asm::load_indirect_i16(A1, A0, 1), "load_indirect_i16", 2),
+        (asm::load_indirect_u32(A1, A0, 1), "load_indirect_u32", 4),
+        (asm::load_indirect_i32(A1, A0, 1), "load_indirect_i32", 4),
+        (asm::load_indirect_u64(A1, A0, 1), "load_indirect_u64", 8),
+        (asm::store_indirect_u16(A1, A0, 1), "store_indirect_u16", 2),
+        (asm::store_indirect_u32(A1, A0, 1), "store_indirect_u32", 4),
+        (asm::store_indirect_u64(A1, A0, 1), "store_indirect_u64", 8),
+        (
+            asm::store_imm_indirect_u16(A0, 1, 1),
+            "store_imm_indirect_u16",
+            2,
+        ),
+        (
+            asm::store_imm_indirect_u32(A0, 1, 1),
+            "store_imm_indirect_u32",
+            4,
+        ),
+        (
+            asm::store_imm_indirect_u64(A0, 1, 1),
+            "store_imm_indirect_u64",
+            8,
+        ),
+    ]
+}
+
+fn assert_misaligned_every_form() {
+    let r = rw_data_address();
+    let forms = misaligned_every_form_program(r);
+    // A0 holds the base of the indirect forms; the forms follow it.
+    let mut code = vec![asm::load_imm(A0, r)];
+    code.extend(forms.iter().map(|(instruction, ..)| *instruction));
+    code.push(asm::ret());
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_misaligned_access_emits_io_error",
+        "misaligned_every_form_test",
+        &build_blob_with_isa(&code, InstructionSetKind::Latest64),
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+    let steps = step_snapshots(&doc);
+    assert_eq!(steps.len(), code.len(), "one step per instruction");
+
+    let got: Vec<(i64, &str, &str)> = io_events(&doc)
+        .iter()
+        .map(|e| {
+            (
+                e["step_id"].as_i64().expect("step_id"),
+                e["metadata"].as_str().unwrap_or(""),
+                e["text"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    // Form i is instruction i + 1, after the base load.
+    let texts: Vec<String> = forms
+        .iter()
+        .enumerate()
+        .map(|(i, (_, op, size))| {
+            format!(
+                "step={} op={op} addr={:#x} size={size} trapped=false",
+                i + 2,
+                r + 1
+            )
+        })
+        .collect();
+    let want: Vec<(i64, &str, &str)> = texts
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            (
+                steps[i + 1].index,
+                "polkavm_misaligned_access",
+                text.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(got, want, "an error for each misaligned form, in order");
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+}
+
+// misaligned_trap_test: on the 64-bit ISA, a 4-byte load at an odd
+// address nothing is mapped at. The access is misaligned and faults:
+// the misaligned-access event says it trapped, and the fault follows it
+// at the same step.
+fn misaligned_trap_program() -> Vec<Instruction> {
+    vec![asm::load_u32(A1, 0x10001), asm::ret()]
+}
+
+fn assert_misaligned_trapping_access() {
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_misaligned_access_emits_io_error",
+        "misaligned_trap_test",
+        &build_blob_with_isa(&misaligned_trap_program(), InstructionSetKind::Latest64),
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+    let steps = step_snapshots(&doc);
+    assert_eq!(steps.len(), 1, "execution stops at the faulting load");
+
+    let io = io_events(&doc);
+    let got: Vec<(i64, &str, &str)> = io
+        .iter()
+        .map(|e| {
+            (
+                e["step_id"].as_i64().expect("step_id"),
+                e["metadata"].as_str().unwrap_or(""),
+                e["text"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got.len(),
+        2,
+        "the misaligned access, then the fault; got {got:?}"
+    );
+    assert_eq!(
+        got[0],
+        (
+            steps[0].index,
+            "polkavm_misaligned_access",
+            "step=1 op=load_u32 addr=0x10001 size=4 trapped=true"
+        ),
+        "the misaligned load trapped"
+    );
+    assert_eq!(got[1].0, steps[0].index, "the fault is at the same step");
+    assert_eq!(got[1].1, "polkavm_segfault");
+    assert!(
+        got[1].2.starts_with("step=1 pc=")
+            && got[1]
+                .2
+                .ends_with(" op=load_u32 address=0x10001 access_size=4 write_protected=false"),
+        "the fault names the load and its address; got {:?}",
+        got[1].2
+    );
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+}
+
+// sbrk_out_of_bounds_test: grow the heap by 0x1000 bytes with `sbrk`,
+// which returns the new heap top and maps memory up to the next page
+// boundary. Write the heap's last byte and read it back, then load the
+// first byte past the mapped region (the page-rounded heap top).
+fn sbrk_out_of_bounds_emits_program() -> Vec<Instruction> {
+    vec![
+        // -- 0..1 -- A0 = sbrk(0x1000): the new heap top
+        asm::load_imm(A1, 0x1000),
+        asm::sbrk(A0, A1),
+        // -- 2..4 -- the heap's last byte is writable and reads back
+        asm::load_imm(A2, 0xAB),
+        asm::store_indirect_u8(A2, A0, (-1i32) as u32),
+        asm::load_indirect_u8(A3, A0, (-1i32) as u32),
+        // -- 5..6 -- A4 = the heap top rounded up to its page: the end
+        //            of the mapped region
+        asm::add_imm_32(A4, A0, 0xFFF),
+        asm::and_imm(A4, A4, 0xFFFF_F000),
+        // -- 7 -- out of bounds
+        asm::load_indirect_u8(A5, A4, 0),
+        // Dead code.
+        asm::load_imm(A0, 999),
+        asm::ret(),
+    ]
+}
+
+#[test]
+fn test_sbrk_out_of_bounds_emits_io_error() {
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_sbrk_out_of_bounds_emits_io_error",
+        "sbrk_out_of_bounds_test",
+        &build_blob_with_isa(
+            &sbrk_out_of_bounds_emits_program(),
+            InstructionSetKind::Latest32,
+        ),
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+
+    let steps = step_snapshots(&doc);
+    assert_eq!(steps.len(), 8, "execution stops at the out-of-bounds load");
+    let heap_top = steps[2].regs["arg0"];
+    assert!(
+        heap_top > 0x1000,
+        "sbrk returned the new heap top; got {heap_top:#x}"
+    );
+    assert_eq!(
+        steps[5].regs["arg3"], 0xAB,
+        "the heap's last byte reads back"
+    );
+    let mapped_end = (heap_top + 0xFFF) & !0xFFF;
+    assert_eq!(
+        steps[7].regs["arg4"], mapped_end,
+        "A4 is the end of the mapped region"
+    );
+
+    let event = single_error_event(&doc, "polkavm_segfault");
+    let text = event["text"].as_str().expect("event text");
+    assert!(
+        text.starts_with("step=8 pc=")
+            && text.ends_with(&format!(
+                " op=load_indirect_u8 address={mapped_end:#x} access_size=1 write_protected=false"
+            )),
+        "the event names the load and the offending address; got {text:?}"
+    );
+    assert_eq!(
+        event["step_id"].as_i64(),
+        Some(steps[7].index),
+        "raised at the load's step"
+    );
+    assert!(
+        !values_for(&doc, "arg0").contains(&999),
+        "no step runs past the fault"
+    );
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+}
+
+// not_enough_gas_test: main calls a subroutine that loops forever; the
+// gas budget runs out inside it. The trace must tag the termination and
+// still close the subroutine, main and <toplevel> exactly once each.
+//
+//   BB0  load_imm_and_jump(RA, jt[0], BB1)      call the loop
+//   BB1  add_imm_32(A0, A0, 1); jump(BB1)       loop until out of gas
+//   BB2  (jt[0]) ret                            never reached
+fn not_enough_gas_emits_program() -> (Vec<Instruction>, Vec<u32>) {
+    let code = vec![
+        asm::load_imm_and_jump(RA, jump_table_address(0), 1),
+        asm::add_imm_32(A0, A0, 1),
+        asm::jump(1),
+        asm::ret(),
+    ];
+    (code, vec![2])
+}
+
+#[test]
+fn test_not_enough_gas_emits_io_error_and_balances_return() {
+    let _guard = GasLimitGuard::set(40);
+    let (code, jump_table) = not_enough_gas_emits_program();
+    let blob = build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32);
+    let offsets = instruction_offsets(&blob, code.len());
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_not_enough_gas_emits_io_error_and_balances_return",
+        "not_enough_gas_test",
+        &blob,
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+
+    let event = single_error_event(&doc, "polkavm_out_of_gas");
+    let text = event["text"].as_str().expect("event text");
+    let reported: u64 = text
+        .strip_prefix("step=")
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("the event is exactly `step=<n>`; got {text:?}"));
+
+    let steps = step_snapshots(&doc);
+    // The loop is BB1, which starts at instruction 1.
+    let looping = format!("fn_at_pc_{}", offsets[1]);
+    assert!(
+        steps.len() > 4,
+        "the loop ran several iterations before gas ran out"
+    );
+    assert_eq!(steps[0].function, "main");
+    assert!(
+        steps[1..].iter().all(|s| s.function == looping),
+        "every later step is in the looping callee"
+    );
+    assert_eq!(
+        reported,
+        steps.len() as u64,
+        "the event names the last step"
+    );
+    assert_eq!(
+        event["step_id"].as_i64(),
+        Some(steps.last().unwrap().index),
+        "raised at the last step"
+    );
+    // A0 counts iterations: each pass of the add raises it by one.
+    let counter: Vec<i64> = steps[1..]
+        .iter()
+        .step_by(2)
+        .map(|s| s.regs["arg0"])
+        .collect();
+    let expected: Vec<i64> = (0..counter.len() as i64).collect();
+    assert_eq!(counter, expected, "A0 at each add, one more per iteration");
+
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec!["<toplevel>", "main", looping.as_str()],
+        "calls: <toplevel>, main, the loop"
+    );
+    let exits = doc["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "call_exit")
+        .count();
+    assert_eq!(exits, 3, "the loop, main and <toplevel> each exit");
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+
+    // Out of gas exactly where a frame starts or ends.
+    drop(_guard);
+    assert_out_of_gas_at_each_frame_boundary();
+}
+
+// ===========================================================================
+// Exact per-instruction results
+// ===========================================================================
+//
+// Each fixture below is straight-line code: every instruction runs once,
+// at its own line, so the register snapshot of the step after an
+// instruction shows exactly what that instruction wrote
+// (`assert_straight_line_results`). The expected values are computed with
+// Rust's own integer operations, independently of PolkaVM and of the
+// recorder.
+//
+// Register values decode as the register's bits read as an i64. On the
+// 32-bit ISA a register holds 32 bits (`u32` below); on the 64-bit ISA a
+// 32-bit operation sign-extends its result to 64 bits.
+
+/// A 32-bit ISA register value.
+const fn u(value: u32) -> i64 {
+    value as i64
+}
+
+/// A 64-bit ISA register value.
+const fn q(value: u64) -> i64 {
+    value as i64
+}
+
+/// A 64-bit ISA register value written by a 32-bit operation.
+const fn sx(value: u32) -> i64 {
+    value as i32 as i64
+}
+
+type Expect = Option<(&'static str, i64)>;
+
+fn record_straight_line(
+    test_name: &str,
+    blob_basename: &str,
+    program: &[(Instruction, Expect)],
+    isa: InstructionSetKind,
+) -> serde_json::Value {
+    let code: Vec<Instruction> = program.iter().map(|(i, _)| *i).collect();
+    let (doc, source_path, writer) =
+        record_blob_and_dump_full(test_name, blob_basename, &build_blob_with_isa(&code, isa));
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec!["<toplevel>", "main"],
+        "straight-line code makes no call"
+    );
+    assert!(
+        io_events(&doc).is_empty(),
+        "no errors: {:?}",
+        io_events(&doc)
+    );
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+    assert_straight_line_results(&doc, program);
+    doc
+}
+
+const BITWISE_A: u32 = 0xCAFE_F00D;
+const BITWISE_B: u32 = 0x0F0F_0F0F;
+const BITWISE_IMM: u32 = 0x00FF_00FF;
+
+fn bitwise_exact_program() -> Vec<(Instruction, Expect)> {
+    let (a, b, imm) = (BITWISE_A, BITWISE_B, BITWISE_IMM);
+    let sra = |v: u32, n: u32| ((v as i32) >> n) as u32;
+    let mut p = vec![
+        (asm::load_imm(A0, a), Some(("arg0", u(a)))),
+        (asm::load_imm(A1, b), Some(("arg1", u(b)))),
+        (asm::and(S0, A0, A1), Some(("S0", u(a & b)))),
+        (asm::or(S0, A0, A1), Some(("S0", u(a | b)))),
+        (asm::xor(S0, A0, A1), Some(("S0", u(a ^ b)))),
+        (asm::and_imm(S1, A0, imm), Some(("S1", u(a & imm)))),
+        (asm::or_imm(S1, A0, imm), Some(("S1", u(a | imm)))),
+        (asm::xor_imm(S1, A0, imm), Some(("S1", u(a ^ imm)))),
+    ];
+    // 4 first, so that every shift amount, 0 included, changes A2.
+    for n in [4u32, 0, 16, 31] {
+        p.push((
+            asm::shift_logical_left_imm_32(T0, A0, n),
+            Some(("T0", u(a << n))),
+        ));
+        p.push((
+            asm::shift_logical_right_imm_32(T1, A0, n),
+            Some(("T1", u(a >> n))),
+        ));
+        p.push((
+            asm::shift_arithmetic_right_imm_32(T2, A0, n),
+            Some(("T2", u(sra(a, n)))),
+        ));
+        p.push((asm::load_imm(A2, n), Some(("arg2", u(n)))));
+        p.push((
+            asm::shift_logical_left_32(A3, A0, A2),
+            Some(("arg3", u(a << n))),
+        ));
+        p.push((
+            asm::shift_logical_right_32(A4, A0, A2),
+            Some(("arg4", u(a >> n))),
+        ));
+        p.push((
+            asm::shift_arithmetic_right_32(A5, A0, A2),
+            Some(("arg5", u(sra(a, n)))),
+        ));
+    }
+    // The `_alt` forms shift the immediate by the register: d = imm op s.
+    p.push((asm::load_imm(A2, 4), Some(("arg2", 4))));
+    p.push((
+        asm::shift_logical_left_imm_alt_32(T0, A2, a),
+        Some(("T0", u(a << 4))),
+    ));
+    p.push((
+        asm::shift_logical_right_imm_alt_32(T1, A2, a),
+        Some(("T1", u(a >> 4))),
+    ));
+    p.push((
+        asm::shift_arithmetic_right_imm_alt_32(T2, A2, a),
+        Some(("T2", u(sra(a, 4)))),
+    ));
+    // The shift amount is masked to 5 bits: 36 shifts by 4.
+    p.push((asm::load_imm(A2, 36), Some(("arg2", 36))));
+    p.push((
+        asm::shift_logical_left_32(A3, A0, A2),
+        Some(("arg3", u(a << 4))),
+    ));
+    p.push((asm::ret(), None));
+    p
+}
+
+const ARITH_A: u64 = 0x0000_0001_FFFF_FFFE;
+const ARITH_B: u64 = 0x0000_0001_0000_0001;
+
+fn arith_64_exact_program() -> Vec<(Instruction, Expect)> {
+    let (a, b) = (ARITH_A, ARITH_B);
+    let min = 0x8000_0000_0000_0000u64;
+    vec![
+        (asm::load_imm64(A0, a), Some(("arg0", q(a)))),
+        (asm::load_imm64(A1, b), Some(("arg1", q(b)))),
+        // 64-bit sum, and the 32-bit sum of the same registers: the low
+        // halves 0xFFFF_FFFE + 1, sign-extended.
+        (
+            asm::add_64(A2, A0, A1),
+            Some(("arg2", q(0x0000_0002_FFFF_FFFF))),
+        ),
+        (asm::add_32(A3, A0, A1), Some(("arg3", sx(0xFFFF_FFFF)))),
+        (asm::sub_64(A4, A0, A1), Some(("arg4", q(a - b)))),
+        (
+            asm::sub_32(A5, A0, A1),
+            Some(("arg5", sx(0xFFFF_FFFE_u32.wrapping_sub(1)))),
+        ),
+        (asm::mul_64(S0, A0, A1), Some(("S0", q(a.wrapping_mul(b))))),
+        (
+            asm::mul_32(S1, A0, A1),
+            Some(("S1", sx(0xFFFF_FFFE_u32.wrapping_mul(1)))),
+        ),
+        (asm::mul_imm_64(T0, A0, 3), Some(("T0", q(a * 3)))),
+        (asm::add_imm_64(T1, A0, 2), Some(("T1", q(a + 2)))),
+        // A 64-bit immediate operand is the 32-bit immediate sign-extended.
+        (
+            asm::add_imm_64(T2, A0, (-3i32) as u32),
+            Some(("T2", q(a - 3))),
+        ),
+        (
+            asm::negate_and_add_imm_64(T2, A0, 5),
+            Some(("T2", q(5u64.wrapping_sub(a)))),
+        ),
+        (asm::load_imm(A2, 33), Some(("arg2", 33))),
+        (
+            asm::shift_logical_left_64(A3, A0, A2),
+            Some(("arg3", q(a << 33))),
+        ),
+        (
+            asm::shift_logical_left_imm_64(A4, A0, 33),
+            Some(("arg4", q(a << 33))),
+        ),
+        (
+            asm::shift_logical_right_imm_64(A5, A0, 1),
+            Some(("arg5", q(a >> 1))),
+        ),
+        (asm::load_imm64(S0, min), Some(("S0", q(min)))),
+        (
+            asm::shift_arithmetic_right_imm_64(S1, S0, 60),
+            Some(("S1", (min as i64) >> 60)),
+        ),
+        (
+            asm::shift_logical_right_64(T0, S0, A2),
+            Some(("T0", q(min >> 33))),
+        ),
+        (
+            asm::shift_arithmetic_right_64(T1, S0, A2),
+            Some(("T1", (min as i64) >> 33)),
+        ),
+        (asm::ret(), None),
+    ]
+}
+
+#[test]
+fn test_arith_64_via_ct_print_full() {
+    record_straight_line(
+        "test_arith_64_via_ct_print_full",
+        "arith_64_test",
+        &arith_64_exact_program(),
+        InstructionSetKind::Latest64,
+    );
+}
+
+/// Dividend / divisor pairs: positive / positive, negative / positive,
+/// positive / negative and INT_MIN / -1.
+const MUL_DIV_PAIRS: [(i32, i32); 4] = [(100, 7), (-100, 7), (100, -7), (i32::MIN, -1)];
+
+/// Each division case reuses A0..A5, and two cases can share an operand
+/// or a result. Loading a value none of them takes into A0..A5 first
+/// makes every write of the case change its register, so each check
+/// proves the instruction wrote it.
+fn mul_div_sentinels() -> Vec<(Instruction, Expect)> {
+    const SENTINEL: u32 = 0x5EED_5EED;
+    [
+        (A0, "arg0"),
+        (A1, "arg1"),
+        (A2, "arg2"),
+        (A3, "arg3"),
+        (A4, "arg4"),
+        (A5, "arg5"),
+    ]
+    .into_iter()
+    .map(|(reg, name)| {
+        (
+            asm::load_imm(reg, SENTINEL),
+            Some((name, i64::from(SENTINEL))),
+        )
+    })
+    .collect()
+}
+
+fn mul_div_exact_program() -> Vec<(Instruction, Expect)> {
+    let hi_ss = |a: i32, b: i32| ((i64::from(a) * i64::from(b)) >> 32) as u32;
+    let hi_uu = |a: u32, b: u32| ((u64::from(a) * u64::from(b)) >> 32) as u32;
+    let hi_su = |a: i32, b: u32| ((i64::from(a) * i64::from(b)) >> 32) as u32;
+    let mut p = vec![
+        (asm::load_imm(A0, 6), Some(("arg0", 6))),
+        (asm::load_imm(A1, 7), Some(("arg1", 7))),
+        (asm::mul_32(S0, A0, A1), Some(("S0", 42))),
+        (asm::mul_imm_32(S1, A1, 30), Some(("S1", 210))),
+        (
+            asm::load_imm(A0, 0x7FFF_FFFF),
+            Some(("arg0", u(0x7FFF_FFFF))),
+        ),
+        (
+            asm::load_imm(A1, 0xFFFF_FFFF),
+            Some(("arg1", u(0xFFFF_FFFF))),
+        ),
+        (
+            asm::mul_upper_signed_signed(T0, A0, A0),
+            Some(("T0", u(hi_ss(0x7FFF_FFFF, 0x7FFF_FFFF)))),
+        ),
+        (
+            asm::mul_upper_unsigned_unsigned(T1, A1, A1),
+            Some(("T1", u(hi_uu(0xFFFF_FFFF, 0xFFFF_FFFF)))),
+        ),
+        (
+            asm::mul_upper_signed_unsigned(T2, A1, A0),
+            Some(("T2", u(hi_su(-1, 0x7FFF_FFFF)))),
+        ),
+    ];
+    for (n, d) in MUL_DIV_PAIRS {
+        let (nu, du) = (n as u32, d as u32);
+        p.extend(mul_div_sentinels());
+        p.push((asm::load_imm(A0, nu), Some(("arg0", u(nu)))));
+        p.push((asm::load_imm(A1, du), Some(("arg1", u(du)))));
+        p.push((asm::div_unsigned_32(A2, A0, A1), Some(("arg2", u(nu / du)))));
+        p.push((asm::rem_unsigned_32(A3, A0, A1), Some(("arg3", u(nu % du)))));
+        p.push((
+            asm::div_signed_32(A4, A0, A1),
+            Some(("arg4", u(n.wrapping_div(d) as u32))),
+        ));
+        p.push((
+            asm::rem_signed_32(A5, A0, A1),
+            Some(("arg5", u(n.wrapping_rem(d) as u32))),
+        ));
+    }
+    p.push((asm::ret(), None));
+    p
+}
+
+fn mul_div_64_program() -> Vec<(Instruction, Expect)> {
+    let big: u64 = 0x0000_0003_0000_0005;
+    let mut p = vec![
+        (asm::load_imm64(A0, big), Some(("arg0", q(big)))),
+        (
+            asm::mul_64(S0, A0, A0),
+            Some(("S0", q(big.wrapping_mul(big)))),
+        ),
+        (asm::mul_imm_64(S1, A0, 7), Some(("S1", q(big * 7)))),
+    ];
+    for (n, d) in [
+        (1_000_000_000_007i64, 13i64),
+        (-1_000_000_000_007, 13),
+        (i64::MIN, -1),
+    ] {
+        let (nu, du) = (n as u64, d as u64);
+        p.extend(mul_div_sentinels());
+        p.push((asm::load_imm64(A0, nu), Some(("arg0", n))));
+        p.push((asm::load_imm64(A1, du), Some(("arg1", d))));
+        p.push((asm::div_unsigned_64(A2, A0, A1), Some(("arg2", q(nu / du)))));
+        p.push((asm::rem_unsigned_64(A3, A0, A1), Some(("arg3", q(nu % du)))));
+        p.push((
+            asm::div_signed_64(A4, A0, A1),
+            Some(("arg4", n.wrapping_div(d))),
+        ));
+        p.push((
+            asm::rem_signed_64(A5, A0, A1),
+            Some(("arg5", n.wrapping_rem(d))),
+        ));
+    }
+    p.push((asm::ret(), None));
+    p
+}
+
+fn ext_program_32() -> Vec<(Instruction, Expect)> {
+    vec![
+        (asm::load_imm(A0, 0x80), Some(("arg0", 0x80))),
+        (asm::sign_extend_8(A1, A0), Some(("arg1", u(0xFFFF_FF80)))),
+        // PolkaVM has no zero_extend_8: and_imm with 0xFF is its form.
+        (asm::and_imm(A2, A0, 0xFF), Some(("arg2", 0x80))),
+        (asm::load_imm(A3, 0xFFFF), Some(("arg3", 0xFFFF))),
+        (asm::sign_extend_16(A4, A3), Some(("arg4", u(0xFFFF_FFFF)))),
+        (asm::zero_extend_16(A5, A3), Some(("arg5", 0xFFFF))),
+        // Only the low byte / half-word counts.
+        (asm::load_imm(S0, 0x1234_7F80), Some(("S0", 0x1234_7F80))),
+        (asm::sign_extend_8(S1, S0), Some(("S1", u(0xFFFF_FF80)))),
+        (asm::sign_extend_16(T0, S0), Some(("T0", 0x7F80))),
+        (asm::zero_extend_16(T1, S0), Some(("T1", 0x7F80))),
+        // In place, on a positive low byte: the bits above it go.
+        (asm::load_imm(T2, 0x17F), Some(("T2", 0x17F))),
+        (asm::sign_extend_8(T2, T2), Some(("T2", 0x7F))),
+        (asm::ret(), None),
+    ]
+}
+
+fn ext_program_64() -> Vec<(Instruction, Expect)> {
+    vec![
+        (asm::load_imm(A0, 0x80), Some(("arg0", 0x80))),
+        (asm::sign_extend_8(A1, A0), Some(("arg1", -0x80))),
+        (asm::and_imm(A2, A0, 0xFF), Some(("arg2", 0x80))),
+        (asm::load_imm(A3, 0xFFFF), Some(("arg3", 0xFFFF))),
+        (asm::sign_extend_16(A4, A3), Some(("arg4", -1))),
+        (asm::zero_extend_16(A5, A3), Some(("arg5", 0xFFFF))),
+        // The 32-bit width: a 32-bit add of zero sign-extends the low
+        // word into the 64-bit register.
+        (
+            asm::load_imm64(S0, 0x0000_0000_8000_0000),
+            Some(("S0", 0x8000_0000)),
+        ),
+        (asm::add_imm_32(S1, S0, 0), Some(("S1", sx(0x8000_0000)))),
+        (asm::ret(), None),
+    ]
+}
+
+#[test]
+fn test_ext_via_ct_print_full() {
+    record_straight_line(
+        "test_ext_via_ct_print_full",
+        "ext_test",
+        &ext_program_32(),
+        InstructionSetKind::Latest32,
+    );
+    record_straight_line(
+        "test_ext_via_ct_print_full",
+        "ext_test_64",
+        &ext_program_64(),
+        InstructionSetKind::Latest64,
+    );
+}
+
+fn set_less_than_exact_program() -> Vec<(Instruction, Expect)> {
+    // A0 = 0xFFFF_FFFF is -1 signed and 4G - 1 unsigned; A1 = 1. Each
+    // destination is first set to 7, so a 0 result is a write.
+    let neg = 0xFFFF_FFFFu32;
+    let mut p = vec![
+        (asm::load_imm(A0, neg), Some(("arg0", u(neg)))),
+        (asm::load_imm(A1, 1), Some(("arg1", 1))),
+    ];
+    let cases: [(Instruction, &'static str, i64); 8] = [
+        (asm::set_less_than_signed(S0, A0, A1), "S0", 1),
+        (asm::set_less_than_unsigned(S0, A0, A1), "S0", 0),
+        (asm::set_less_than_signed(S0, A1, A0), "S0", 0),
+        (asm::set_less_than_unsigned(S0, A1, A0), "S0", 1),
+        (asm::set_less_than_signed_imm(S0, A0, 1), "S0", 1),
+        (asm::set_less_than_unsigned_imm(S0, A0, 1), "S0", 0),
+        (asm::set_less_than_signed_imm(S0, A1, neg), "S0", 0),
+        (asm::set_less_than_unsigned_imm(S0, A1, neg), "S0", 1),
+    ];
+    for (instruction, reg, value) in cases {
+        p.push((asm::load_imm(S0, 7), Some(("S0", 7))));
+        p.push((instruction, Some((reg, value))));
+    }
+    p.push((asm::ret(), None));
+    p
+}
+
+#[test]
+fn test_set_less_than_via_ct_print_full() {
+    record_straight_line(
+        "test_set_less_than_via_ct_print_full",
+        "set_less_than_test",
+        &set_less_than_exact_program(),
+        InstructionSetKind::Latest32,
+    );
+}
+
+/// The RW segment's address in the blobs `build_blob_with_isa` builds.
+fn rw_data_address() -> u32 {
+    polkavm_common::abi::MemoryMapBuilder::new(polkavm_common::abi::VM_MIN_PAGE_SIZE)
+        .ro_data_size(0)
+        .rw_data_size(64)
+        .stack_size(4096)
+        .build()
+        .expect("memory map")
+        .rw_data_address()
+}
+
+fn memory_load_store_widths_program() -> Vec<(Instruction, Expect)> {
+    // Every width's top bit is set, so a signed load differs from the
+    // unsigned one.
+    let v: u64 = 0x8877_6655_F433_A2B1;
+    let rw = rw_data_address();
+    vec![
+        (asm::load_imm64(A0, v), Some(("arg0", q(v)))),
+        // Direct (absolute address) stores and loads, one slot per width.
+        (asm::store_u8(A0, rw), None),
+        (asm::load_u8(S0, rw), Some(("S0", 0xB1))),
+        (asm::load_i8(S0, rw), Some(("S0", i64::from(0xB1u8 as i8)))),
+        (asm::store_u16(A0, rw + 8), None),
+        (asm::load_u16(S1, rw + 8), Some(("S1", 0xA2B1))),
+        (
+            asm::load_i16(S1, rw + 8),
+            Some(("S1", i64::from(0xA2B1u16 as i16))),
+        ),
+        (asm::store_u32(A0, rw + 16), None),
+        (asm::load_u32(T0, rw + 16), Some(("T0", 0xF433_A2B1))),
+        (
+            asm::load_i32(T0, rw + 16),
+            Some(("T0", i64::from(0xF433_A2B1u32 as i32))),
+        ),
+        (asm::store_u64(A0, rw + 24), None),
+        (asm::load_u64(T1, rw + 24), Some(("T1", q(v)))),
+        // Indirect stores and loads through a base register.
+        (asm::load_imm(A1, rw), Some(("arg1", u(rw)))),
+        (asm::store_indirect_u64(A0, A1, 32), None),
+        (asm::load_indirect_u64(A2, A1, 32), Some(("arg2", q(v)))),
+        (
+            asm::load_indirect_u32(A3, A1, 32),
+            Some(("arg3", 0xF433_A2B1)),
+        ),
+        (
+            asm::load_indirect_i32(A3, A1, 32),
+            Some(("arg3", i64::from(0xF433_A2B1u32 as i32))),
+        ),
+        (asm::load_indirect_u16(A4, A1, 32), Some(("arg4", 0xA2B1))),
+        (
+            asm::load_indirect_i16(A4, A1, 32),
+            Some(("arg4", i64::from(0xA2B1u16 as i16))),
+        ),
+        (asm::load_indirect_u8(A5, A1, 32), Some(("arg5", 0xB1))),
+        (
+            asm::load_indirect_i8(A5, A1, 32),
+            Some(("arg5", i64::from(0xB1u8 as i8))),
+        ),
+        // A narrower store leaves the rest of the word: overwrite the low
+        // half-word of the stored u64 and read all 8 bytes back.
+        (asm::load_imm(T2, 0x1234), Some(("T2", 0x1234))),
+        (asm::store_indirect_u16(T2, A1, 32), None),
+        (
+            asm::load_indirect_u64(A2, A1, 32),
+            Some(("arg2", q((v & !0xFFFF) | 0x1234))),
+        ),
+        (asm::ret(), None),
+    ]
+}
+
+#[test]
+fn test_memory_load_store_widths_via_ct_print_full() {
+    record_straight_line(
+        "test_memory_load_store_widths_via_ct_print_full",
+        "memory_load_store_test",
+        &memory_load_store_widths_program(),
+        InstructionSetKind::Latest64,
+    );
+}
+
+fn move_reg_and_load_imm_program_64() -> Vec<(Instruction, Expect)> {
+    vec![
+        // load_imm sign-extends its 32-bit immediate on the 64-bit ISA.
+        (asm::load_imm(A0, 0x7FFF_FFFF), Some(("arg0", 0x7FFF_FFFF))),
+        (
+            asm::load_imm(A1, 0x8000_0000),
+            Some(("arg1", i64::from(i32::MIN))),
+        ),
+        (asm::load_imm(A2, 0xFFFF_FFFF), Some(("arg2", -1))),
+        (asm::load_imm(A3, 0x5EED), Some(("arg3", 0x5EED))),
+        (asm::load_imm(A3, 0), Some(("arg3", 0))),
+        // load_imm64 takes all 64 bits.
+        (
+            asm::load_imm64(A4, i64::MAX as u64),
+            Some(("arg4", i64::MAX)),
+        ),
+        (
+            asm::load_imm64(A5, i64::MIN as u64),
+            Some(("arg5", i64::MIN)),
+        ),
+        (
+            asm::load_imm64(S0, 0x0000_0000_8000_0000),
+            Some(("S0", 0x8000_0000)),
+        ),
+        (
+            asm::load_imm64(S1, 0x0000_0001_0000_0000),
+            Some(("S1", 0x1_0000_0000)),
+        ),
+        // move_reg copies all 64 bits.
+        (asm::move_reg(T0, A5), Some(("T0", i64::MIN))),
+        (asm::move_reg(T1, A4), Some(("T1", i64::MAX))),
+        (asm::move_reg(T2, A1), Some(("T2", i64::from(i32::MIN)))),
+        (asm::move_reg(A4, A3), Some(("arg4", 0))),
+        (asm::move_reg(A3, S1), Some(("arg3", 0x1_0000_0000))),
+        (asm::ret(), None),
+    ]
+}
+
+fn move_reg_and_load_imm_program_32() -> Vec<(Instruction, Expect)> {
+    vec![
+        (asm::load_imm(A0, 0x7FFF_FFFF), Some(("arg0", 0x7FFF_FFFF))),
+        (asm::load_imm(A1, 0x8000_0000), Some(("arg1", 0x8000_0000))),
+        (
+            asm::load_imm(A2, 0xFFFF_FFFF),
+            Some(("arg2", u(0xFFFF_FFFF))),
+        ),
+        (asm::move_reg(S0, A1), Some(("S0", 0x8000_0000))),
+        (asm::move_reg(S1, A2), Some(("S1", u(0xFFFF_FFFF)))),
+        (asm::move_reg(A2, A0), Some(("arg2", 0x7FFF_FFFF))),
+        (asm::ret(), None),
+    ]
+}
+
+#[test]
+fn test_move_reg_and_load_imm_via_ct_print_full() {
+    record_straight_line(
+        "test_move_reg_and_load_imm_via_ct_print_full",
+        "move_reg_and_load_imm_test",
+        &move_reg_and_load_imm_program_64(),
+        InstructionSetKind::Latest64,
+    );
+    record_straight_line(
+        "test_move_reg_and_load_imm_via_ct_print_full",
+        "move_reg_and_load_imm_test_32",
+        &move_reg_and_load_imm_program_32(),
+        InstructionSetKind::Latest32,
+    );
+}
+
+// ===========================================================================
+// pallet-revive host calls: each `ecalli` is a leaf frame named by its
+// canonical host function, whose call record carries A0..A5 as `a0..a5`
+// and whose entry step snapshots those registers (the call boundary).
+// ===========================================================================
+
+/// Assert the trace's host calls, in order: each a leaf frame inside main
+/// with its canonical name, exactly these A0..A5 values as call args and
+/// at its call boundary, and exactly one exit.
+fn assert_host_calls(doc: &serde_json::Value, expected: &[(&str, [i64; 6])]) {
+    let entries = call_entries(doc);
+    let names: Vec<&str> = entries
+        .iter()
+        .map(|e| e["function"].as_str().expect("call_entry.function"))
+        .collect();
+    let mut want = vec!["<toplevel>", "main"];
+    want.extend(expected.iter().map(|(name, _)| *name));
+    assert_eq!(names, want, "the call table: canonical host-function names");
+    let main_key = &entries[1]["call_key"];
+    let steps = step_snapshots(doc);
+    let events = doc["events"].as_array().expect("events array");
+    for (entry, (name, args)) in entries[2..].iter().zip(expected) {
+        assert_eq!(
+            entry["depth"].as_i64(),
+            Some(2),
+            "{name} is called from main"
+        );
+        assert_eq!(
+            &entry["parent_call_key"], main_key,
+            "{name} is called from main"
+        );
+        let call_args: Vec<(String, i64)> = entry["args"]
+            .as_array()
+            .expect("call_entry.args")
+            .iter()
+            .map(|a| {
+                (
+                    a["varname"].as_str().expect("arg name").to_string(),
+                    a["value"]["i"].as_i64().expect("arg value"),
+                )
+            })
+            .collect();
+        let want_args: Vec<(String, i64)> = args
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (format!("a{i}"), *v))
+            .collect();
+        assert_eq!(call_args, want_args, "{name}'s call args are A0..A5");
+        let exits: Vec<&serde_json::Value> = events
+            .iter()
+            .filter(|e| e["kind"] == "call_exit" && e["call_key"] == entry["call_key"])
+            .collect();
+        assert_eq!(exits.len(), 1, "{name} exits exactly once");
+        assert_eq!(
+            exits[0]["exit_step"], entry["entry_step"],
+            "{name} is a leaf call"
+        );
+        let boundary = steps
+            .iter()
+            .find(|s| Some(s.index) == entry["entry_step"].as_i64())
+            .unwrap_or_else(|| panic!("{name}'s entry step is in the trace"));
+        assert_eq!(
+            boundary.function, *name,
+            "the call boundary step is the ecalli"
+        );
+        assert_eq!(
+            boundary.args,
+            Some(*args),
+            "the args Sequence at {name}'s call boundary"
+        );
+        for (i, v) in args.iter().enumerate() {
+            assert_eq!(
+                boundary.regs[&format!("arg{i}")],
+                *v,
+                "A{i} at {name}'s call boundary"
+            );
+        }
+    }
+}
+
+/// Assert the trace's io events, in order, as (kind, tag, text), each at
+/// the entry step of the host call it belongs to.
+fn assert_host_events(doc: &serde_json::Value, expected: &[(&str, &str, &str, &str)]) {
+    let io = io_events(doc);
+    let got: Vec<(&str, &str, &str)> = io
+        .iter()
+        .map(|e| {
+            (
+                e["io_kind"].as_str().unwrap_or(""),
+                e["metadata"].as_str().unwrap_or(""),
+                e["text"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    let want: Vec<(&str, &str, &str)> = expected.iter().map(|(_, k, t, x)| (*k, *t, *x)).collect();
+    assert_eq!(got, want, "io events: (kind, tag, text)");
+    let entries = call_entries(doc);
+    for (event, (host, ..)) in io.iter().zip(expected) {
+        let entry = entries
+            .iter()
+            .find(|e| e["function"] == *host)
+            .unwrap_or_else(|| panic!("{host} is called"));
+        assert_eq!(
+            event["step_id"], entry["entry_step"],
+            "{host}'s event is at its call"
+        );
+    }
+}
+
+fn record_host_program(
+    test_name: &str,
+    blob_basename: &str,
+    code: &[Instruction],
+) -> serde_json::Value {
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        test_name,
+        blob_basename,
+        &build_blob_with_isa(code, InstructionSetKind::Latest32),
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+    doc
+}
+
+#[test]
+fn test_pallet_revive_storage_full_cycle() {
+    let doc = record_host_program(
+        "test_pallet_revive_storage_full_cycle",
+        "pallet_revive_storage_test",
+        &pallet_revive_storage_program(),
+    );
+    assert_host_calls(
+        &doc,
+        &[
+            ("seal_set_storage", [0x1000, 4, 0x1100, 8, 0, 0]),
+            ("seal_get_storage", [0x1000, 4, 0x2000, 0x2200, 0, 0]),
+        ],
+    );
+    assert_host_events(
+        &doc,
+        &[
+            (
+                "seal_set_storage",
+                "TraceLogEvent",
+                "seal_set_storage",
+                "key_ptr=0x1000 key_len=4 value_ptr=0x1100 value_len=8",
+            ),
+            (
+                "seal_get_storage",
+                "TraceLogEvent",
+                "seal_get_storage",
+                "key_ptr=0x1000 key_len=4 out_ptr=0x2000 out_len_ptr=0x2200",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn test_pallet_revive_event_via_ct_print_full() {
+    let doc = record_host_program(
+        "test_pallet_revive_event_via_ct_print_full",
+        "pallet_revive_event_test",
+        &pallet_revive_event_program(),
+    );
+    assert_host_calls(
+        &doc,
+        &[("seal_deposit_event", [0x2000, 64, 0x2100, 128, 0, 0])],
+    );
+    assert_host_events(
+        &doc,
+        &[(
+            "seal_deposit_event",
+            "EvmEvent",
+            "ink_deposit_event",
+            "topics_ptr=0x2000 topics_len=64 data_ptr=0x2100 data_len=128",
+        )],
+    );
+}
+
+// pallet_revive_hash_test: the four hash host functions on one input
+// buffer, each writing to its own output buffer.
+fn pallet_revive_hash_family_program() -> Vec<Instruction> {
+    let mut code = Vec::new();
+    for (index, out) in [(18u32, 0x3100u32), (19, 0x3200), (20, 0x3300), (21, 0x3400)] {
+        code.push(asm::load_imm(A0, 0x3000));
+        code.push(asm::load_imm(A1, 32));
+        code.push(asm::load_imm(A2, out));
+        code.push(asm::ecalli(index));
+    }
+    code.push(asm::ret());
+    code
+}
+
+#[test]
+fn test_pallet_revive_hash_family_via_ct_print_full() {
+    let doc = record_host_program(
+        "test_pallet_revive_hash_family_via_ct_print_full",
+        "pallet_revive_hash_test",
+        &pallet_revive_hash_family_program(),
+    );
+    let hashes = [
+        ("seal_hash_sha2_256", 0x3100),
+        ("seal_hash_keccak_256", 0x3200),
+        ("seal_hash_blake2_256", 0x3300),
+        ("seal_hash_blake2_128", 0x3400),
+    ];
+    let calls: Vec<(&str, [i64; 6])> = hashes
+        .iter()
+        .map(|(name, out)| (*name, [0x3000, 32, *out, 0, 0, 0]))
+        .collect();
+    assert_host_calls(&doc, &calls);
+    let texts: Vec<String> = hashes
+        .iter()
+        .map(|(_, out)| format!("input_ptr=0x3000 input_len=32 output_ptr={out:#x}"))
+        .collect();
+    let events: Vec<(&str, &str, &str, &str)> = hashes
+        .iter()
+        .zip(&texts)
+        .map(|((name, _), text)| (*name, "TraceLogEvent", *name, text.as_str()))
+        .collect();
+    assert_host_events(&doc, &events);
+}
+
+// pallet_revive_cross_contract_call_test: `seal_call` then
+// `seal_instantiate`, against the recorder's stub host handler.
+fn pallet_revive_cross_contract_program() -> Vec<Instruction> {
+    let mut code = pallet_revive_cross_contract_call_program();
+    code.pop(); // the trailing `ret`
+    code.extend([
+        // seal_instantiate: code hash, value, gas, input buffer, output
+        asm::load_imm(A0, 0x6000),
+        asm::load_imm(A1, 0x6100),
+        asm::load_imm(A2, 2_000_000),
+        asm::load_imm(A3, 0x6200),
+        asm::load_imm(A4, 96),
+        asm::load_imm(A5, 0x6300),
+        asm::ecalli(8),
+        asm::ret(),
+    ]);
+    code
+}
+
+#[test]
+fn test_pallet_revive_cross_contract_call_via_ct_print_full() {
+    let doc = record_host_program(
+        "test_pallet_revive_cross_contract_call_via_ct_print_full",
+        "pallet_revive_cross_contract_call_test",
+        &pallet_revive_cross_contract_program(),
+    );
+    assert_host_calls(
+        &doc,
+        &[
+            ("seal_call", [0x5000, 0x5100, 1_000_000, 0x5200, 64, 0x5300]),
+            (
+                "seal_instantiate",
+                [0x6000, 0x6100, 2_000_000, 0x6200, 96, 0x6300],
+            ),
+        ],
+    );
+    assert_host_events(
+        &doc,
+        &[(
+            "seal_call",
+            "TraceLogEvent",
+            "seal_call",
+            "dest_ptr=0x5000 value_ptr=0x5100 gas_limit=1000000 input_ptr=0x5200 input_len=64 output_ptr=0x5300",
+        )],
+    );
+}
+
+// out_of_gas_at_a_frame_boundary_test: main calls a one-instruction
+// callee, then returns through a one-instruction block, so a basic block
+// starts at the call, at the callee's `ret`, at the restore of RA and at
+// main's `ret`. PolkaVM reports a block's first instruction before
+// charging the block's gas, so when the gas runs out there that
+// instruction never ran, and the trace must show neither its Call nor
+// its Return.
+//
+//   BB0  load_imm_and_jump(RA, jt[0], BB1)       call the callee
+//   BB1  ret                                     the callee returns
+//   BB2  (jt[0]) load_imm(RA, host); jump(BB3)   restore RA
+//   BB3  ret                                     main returns to the host
+fn out_of_gas_at_a_frame_boundary_program() -> (Vec<Instruction>, Vec<u32>) {
+    let code = vec![
+        asm::load_imm_and_jump(RA, jump_table_address(0), 1),
+        asm::ret(),
+        asm::load_imm(RA, RETURN_TO_HOST),
+        asm::jump(3),
+        asm::ret(),
+    ];
+    (code, vec![2])
+}
+
+/// The trace's events in order, as `kind function` (steps with their
+/// line, io events with their tag).
+fn event_stream(doc: &serde_json::Value) -> Vec<String> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .map(|e| match e["kind"].as_str().expect("event kind") {
+            "step" => format!("step {}:{}", e["function"].as_str().unwrap(), e["line"]),
+            "io" => format!("io {}", e["metadata"].as_str().unwrap()),
+            kind => format!("{kind} {}", e["function"].as_str().unwrap()),
+        })
+        .collect()
+}
+
+/// For every gas budget from none to enough, record
+/// `out_of_gas_at_a_frame_boundary_test` and assert its exact event
+/// stream: a frame is entered only if its call ran and exits before the
+/// out-of-gas event only if its return ran.
+fn assert_out_of_gas_at_each_frame_boundary() {
+    let (code, jump_table) = out_of_gas_at_a_frame_boundary_program();
+    let blob = build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32);
+    let line: Vec<i64> = instruction_offsets(&blob, code.len())
+        .iter()
+        .map(|o| o + 1)
+        .collect();
+    let callee = format!("fn_at_pc_{}", line[1] - 1);
+    let head = |s: &mut Vec<String>| {
+        s.extend([
+            "call_entry <toplevel>".to_string(),
+            "step <toplevel>:1".to_string(),
+            "call_entry main".to_string(),
+            format!("step main:{}", line[0]),
+        ])
+    };
+    let out_of_gas = "io polkavm_out_of_gas".to_string();
+    let exit = |f: &str| format!("call_exit {f}");
+    let step = |f: &str, i: usize| format!("step {f}:{}", line[i]);
+    let into_callee = [format!("call_entry {callee}"), step(&callee, 1)];
+    let back_in_main = [exit(&callee), step("main", 2)];
+    let mut expected: Vec<Vec<String>> = Vec::new();
+    // gas 0: the call never ran.
+    let mut s = Vec::new();
+    head(&mut s);
+    s.extend([out_of_gas.clone(), exit("main"), exit("<toplevel>")]);
+    expected.push(s);
+    // gas 1: the call ran; the callee's return did not.
+    let mut s = Vec::new();
+    head(&mut s);
+    s.extend(into_callee.clone());
+    s.extend([
+        out_of_gas.clone(),
+        exit(&callee),
+        exit("main"),
+        exit("<toplevel>"),
+    ]);
+    expected.push(s);
+    // gas 2 (and 3): the callee returned; the restore of RA did not run.
+    let mut s = Vec::new();
+    head(&mut s);
+    s.extend(into_callee.clone());
+    s.extend(back_in_main.clone());
+    s.extend([out_of_gas.clone(), exit("main"), exit("<toplevel>")]);
+    expected.push(s);
+    // gas 4 (the restore block costs 2): main's return did not run.
+    let mut s = Vec::new();
+    head(&mut s);
+    s.extend(into_callee.clone());
+    s.extend(back_in_main.clone());
+    s.extend([step("main", 3), step("main", 4)]);
+    s.extend([out_of_gas.clone(), exit("main"), exit("<toplevel>")]);
+    expected.push(s);
+    // gas 5: enough; main returns to the host.
+    let mut s = Vec::new();
+    head(&mut s);
+    s.extend(into_callee);
+    s.extend(back_in_main);
+    s.extend([step("main", 3), step("main", 4)]);
+    s.extend([exit("main"), exit("<toplevel>")]);
+    expected.push(s);
+
+    // A block costs one gas per instruction, charged when it starts.
+    let budgets = [0, 1, 2, 3, 4, 5];
+    let expected_for = [0, 1, 2, 2, 3, 4];
+    for (gas, which) in budgets.into_iter().zip(expected_for) {
+        let want = &expected[which];
+        let _guard = GasLimitGuard::set(gas);
+        let (doc, _, writer) = record_blob_and_dump_full(
+            "test_not_enough_gas_emits_io_error_and_balances_return",
+            "out_of_gas_at_a_frame_boundary_test",
+            &blob,
+        );
+        assert_eq!(&event_stream(&doc), want, "gas {gas}: the event stream");
+        assert_eq!(
+            writer, BALANCED,
+            "gas {gas}: no Return without a matching Call"
+        );
+    }
+}
+
+// A call polkavm-linker left un-fused, in a loop: `load_imm(RA, ret)` then
+// a jump to the callee, whose `ret` comes back to `ret`. The pair opens no
+// frame, so the callee's return closes none: the trace keeps main as the
+// only function, however many times the loop runs. With `inlined`, the
+// callee's first instruction sits between the link and the jump, as when
+// the linker inlines a callee's first block into the call site.
+//
+//   BB0  move_reg(S1, RA); load_imm(S0, 1000); jump BB1    save main's RA
+//   BB1  load_imm(RA, jt[0]); [load_imm(A1, 7);] jump BB4  un-fused call
+//   BB2  (jt[0]) add_imm_32(S0, S0, -1); branch S0 != 0 -> BB1
+//   BB3  move_reg(RA, S1); ret                              back to the host
+//   BB4  load_imm(A1, 7); ret                               the callee
+fn unfused_call_loop_program(iterations: u32, inlined: bool) -> (Vec<Instruction>, Vec<u32>) {
+    let mut code = vec![
+        // BB0
+        asm::move_reg(S1, RA),
+        asm::load_imm(S0, iterations),
+        asm::jump(1),
+        // BB1
+        asm::load_imm(RA, jump_table_address(0)),
+    ];
+    if inlined {
+        code.push(asm::load_imm(A1, 7));
+    }
+    code.extend([
+        asm::jump(4),
+        // BB2: jt[0], where each call returns
+        asm::add_imm_32(S0, S0, (-1i32) as u32),
+        asm::branch_not_eq_imm(S0, 0, 1),
+        // BB3
+        asm::move_reg(RA, S1),
+        asm::ret(),
+        // BB4: the callee
+        asm::load_imm(A1, 7),
+        asm::ret(),
+    ]);
+    (code, vec![2])
+}
+
+fn assert_unfused_calls_open_no_frames(test_name: &str, inlined: bool) {
+    let iterations = 1000;
+    let (code, jump_table) = unfused_call_loop_program(iterations, inlined);
+    let blob = build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32);
+    let (doc, source_path, writer) =
+        record_blob_and_dump_full(test_name, "unfused_call_loop_test", &blob);
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+
+    let steps = step_snapshots(&doc);
+    // 3 steps in BB0, 6 per iteration (BB1, BB4, BB2; 7 with the inlined
+    // instruction), 2 in BB3.
+    let per_iteration = if inlined { 7 } else { 6 };
+    assert_eq!(
+        steps.len() as u32,
+        3 + per_iteration * iterations + 2,
+        "one step per instruction run"
+    );
+    assert!(
+        steps.iter().all(|s| s.function == "main"),
+        "every step stays in main: {:?}",
+        steps
+            .iter()
+            .map(|s| s.function.as_str())
+            .find(|f| *f != "main")
+    );
+    assert_eq!(
+        observed_call_sequence(&doc),
+        vec!["<toplevel>", "main"],
+        "call_entry sequence"
+    );
+    assert_eq!(
+        doc["counts"]["calls"].as_u64(),
+        Some(2),
+        "counts={}",
+        doc["counts"]
+    );
+    for entry in call_entries(&doc) {
+        assert!(
+            entry["depth"].as_i64().is_some_and(|d| d <= 1),
+            "depth stays bounded: {entry}"
+        );
+    }
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+    assert!(io_events(&doc).is_empty(), "no errors");
+    // The callee ran every time: A1 = 7 once BB4 has run.
+    assert_eq!(steps.last().unwrap().regs["arg1"], 7, "A1 after the callee");
+}
+
+#[test]
+fn test_unfused_calls_open_no_frames() {
+    assert_unfused_calls_open_no_frames("test_unfused_calls_open_no_frames", false);
+}
+
+#[test]
+fn test_unfused_calls_with_an_inlined_first_instruction_open_no_frames() {
+    assert_unfused_calls_open_no_frames(
+        "test_unfused_calls_with_an_inlined_first_instruction_open_no_frames",
+        true,
     );
 }

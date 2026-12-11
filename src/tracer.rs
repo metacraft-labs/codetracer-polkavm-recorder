@@ -83,6 +83,310 @@ fn read_guest_utf8(instance: &mut polkavm::RawInstance, ptr: u64, len: u64) -> O
     String::from_utf8(bytes).ok()
 }
 
+/// Shadow call stack for in-program subroutine calls, shared by the
+/// bytecode and ELF step loops (through `FrameTracker`).
+///
+/// PolkaVM has no call or return opcode. A call links a return address
+/// into RA and jumps (`load_imm_and_jump`, `load_imm_and_jump_indirect`);
+/// a return is an indirect jump through RA to that address
+/// (`jump_indirect(RA, 0)`, spelt `ret`). Return addresses are jump-table
+/// addresses, the same values `jump_indirect` computes, so a jump through
+/// RA is a return exactly when its target is the return address of a
+/// frame that is still open. Any other jump through RA is computed
+/// dispatch: a call whose return address the recorder cannot know. An
+/// indirect jump through any other register changes no frame (see
+/// `transition`).
+struct ShadowCallStack {
+    /// Return address of each open frame, outermost first. `None` marks
+    /// a frame entered by computed dispatch; it closes when control
+    /// returns to a frame below it.
+    frames: Vec<Option<u32>>,
+    /// Program counter of each jump-table entry, by index.
+    jump_table: Vec<u32>,
+    /// Return addresses linked by un-fused calls (see
+    /// `unfused_call_returns`). A jump through RA to one of them that no
+    /// open frame returns to is the return of such a call, not dispatch.
+    unfused_returns: HashSet<u32>,
+}
+
+impl ShadowCallStack {
+    /// The program counter a dynamic jump to `address` lands on, if the
+    /// address names a jump-table entry.
+    fn resolve(&self, address: u32) -> Option<u32> {
+        use polkavm_common::abi::VM_CODE_ADDRESS_ALIGNMENT;
+        if address == 0 || address & (VM_CODE_ADDRESS_ALIGNMENT - 1) != 0 {
+            return None;
+        }
+        let index = (address / VM_CODE_ADDRESS_ALIGNMENT - 1) as usize;
+        self.jump_table.get(index).copied()
+    }
+
+    /// The trace name of a function entered by a dynamic jump to
+    /// `address`: the same `fn_at_pc_<pc>` a direct call to that code
+    /// gets, or `fn_at_addr_<address>` when no code lives there.
+    fn callee_name(&self, address: u32) -> String {
+        match self.resolve(address) {
+            Some(pc) => format!("fn_at_pc_{pc}"),
+            None => format!("fn_at_addr_{address:#x}"),
+        }
+    }
+
+    /// A call by a dynamic jump to `address`.
+    fn call_to(&self, address: u32) -> FrameTransition {
+        FrameTransition::Call {
+            name: self.callee_name(address),
+            pc: self.resolve(address),
+        }
+    }
+
+    /// How many open frames a jump to `target` closes: every frame above
+    /// and including the innermost one whose return address is `target`.
+    fn frames_closed_by(&self, target: u32) -> Option<usize> {
+        self.frames
+            .iter()
+            .rposition(|frame| *frame == Some(target))
+            .map(|index| self.frames.len() - index)
+    }
+
+    /// The frame change `instruction` makes when it runs with the register
+    /// values `reg` reads (its inputs: step tracing stops before an
+    /// instruction runs), applied to the stack. Only RA carries return
+    /// addresses, as in the RISC-V calling convention PolkaVM code follows:
+    ///
+    ///   * `load_imm_and_jump(RA, ret, callee)` and
+    ///     `load_imm_and_jump_indirect(RA, base, ret, off)` link `ret` into
+    ///     RA and jump: a call returning to `ret`. The indirect form's
+    ///     target is computed from `base` before the link is written.
+    ///     Linking into another register is a load and a jump, no call.
+    ///   * `jump_indirect(RA, _)` to the return address of an open frame
+    ///     returns from that frame and every frame above it; to the return
+    ///     address of an un-fused call (a `load_imm(RA, ret)` the linker did
+    ///     not fuse with its jump, which opened no frame) it changes no
+    ///     frame; to any other address it is computed dispatch: a call.
+    ///   * an indirect jump through any other register (a jump table, a
+    ///     computed goto) changes no frame, even when it lands on an open
+    ///     frame's return address: in recursive code that address is also
+    ///     ordinary code of the callee.
+    fn transition(
+        &mut self,
+        instruction: &Instruction,
+        reg: impl Fn(Reg) -> u64,
+    ) -> FrameTransition {
+        match *instruction {
+            Instruction::load_imm_and_jump(link, value, target) if link.get() == Reg::RA => {
+                self.frames.push(Some(value));
+                FrameTransition::Call {
+                    name: format!("fn_at_pc_{target}"),
+                    pc: Some(target),
+                }
+            }
+            Instruction::load_imm_and_jump_indirect(link, base, value, offset)
+                if link.get() == Reg::RA =>
+            {
+                let target = (reg(base.get()) as u32).wrapping_add(offset);
+                self.frames.push(Some(value));
+                self.call_to(target)
+            }
+            Instruction::jump_indirect(base, offset) if base.get() == Reg::RA => {
+                let target = (reg(Reg::RA) as u32).wrapping_add(offset);
+                if let Some(closed) = self.frames_closed_by(target) {
+                    self.frames.truncate(self.frames.len() - closed);
+                    FrameTransition::Return(closed)
+                } else if self.unfused_returns.contains(&target) {
+                    // The return of an un-fused call: the call opened no
+                    // frame, so its return closes none. Treating it as
+                    // dispatch would open a frame on every such call, one
+                    // nested in the other, for the rest of the run.
+                    FrameTransition::None
+                } else {
+                    self.frames.push(None);
+                    self.call_to(target)
+                }
+            }
+            _ => FrameTransition::None,
+        }
+    }
+
+    /// A frame entered without a call instruction, `ra` being RA on entry.
+    /// When `ra` is the return address of an un-fused call and no open
+    /// frame returns there, the frame is that call's callee and returns to
+    /// `ra`. Otherwise it is a tail jump into a function: it closes with
+    /// the frame below it. Recursion through un-fused calls that link the
+    /// same address at two levels is not told apart: the inner return then
+    /// closes the outer frame (bounded, and every Return still matches a
+    /// Call).
+    fn enter_without_call(&mut self, ra: u32) {
+        let returns_to = (self.unfused_returns.contains(&ra)
+            && self.frames_closed_by(ra).is_none())
+        .then_some(ra);
+        self.frames.push(returns_to);
+    }
+
+    /// Close every open frame, when execution ends; how many there were.
+    fn close_all(&mut self) -> usize {
+        let open = self.frames.len();
+        self.frames.clear();
+        open
+    }
+}
+
+/// The return addresses un-fused calls link.
+///
+/// polkavm-linker splits every call into `load_imm(RA, ret)` and a jump,
+/// and fuses the pair back into `load_imm_and_jump(RA, ret, callee)` only
+/// when the link is still the last instruction of its block and the
+/// return block follows in layout. Otherwise the call stays split: the
+/// link is followed by the jump, by a `fallthrough` into a callee laid out
+/// next, or by the first instructions of an inlined callee. The shadow
+/// call stack sees only fused calls, so the callee's `ret` to `ret`
+/// matches no open frame. These are the addresses every `load_imm` into
+/// RA links, except one directly followed by `jump_indirect(RA, _)`: that
+/// jumps to the loaded address itself, which is computed dispatch.
+///
+/// In the bytecode loop the callee of an un-fused call is not recorded as
+/// a call: its steps belong to the caller's frame. The ELF loop opens a
+/// frame for a user function it enters (see
+/// `ShadowCallStack::enter_without_call`); `record()` links ELF files
+/// without optimisation, where the linker fuses every call, so that path
+/// is defensive.
+fn unfused_call_returns(instruction_at_pc: &HashMap<u32, Instruction>) -> HashSet<u32> {
+    let mut pcs: Vec<u32> = instruction_at_pc.keys().copied().collect();
+    pcs.sort_unstable();
+    pcs.iter()
+        .enumerate()
+        .filter_map(|(i, pc)| {
+            let linked = match instruction_at_pc[pc] {
+                Instruction::load_imm(reg, value) if reg.get() == Reg::RA => value,
+                Instruction::load_imm64(reg, value) if reg.get() == Reg::RA => {
+                    u32::try_from(value).ok()?
+                }
+                _ => return None,
+            };
+            match pcs.get(i + 1).map(|next| instruction_at_pc[next]) {
+                Some(Instruction::jump_indirect(base, _)) if base.get() == Reg::RA => None,
+                _ => Some(linked),
+            }
+        })
+        .collect()
+}
+
+/// A step whose instruction has been reported but may not have run.
+///
+/// PolkaVM reports a basic block's first instruction before charging the
+/// block's gas, so the effects of a step (a Call or Return, an error
+/// event) are held until the next interrupt shows the instruction ran.
+/// The registers are captured when the step is reported: they are the
+/// instruction's inputs.
+struct PendingStep {
+    instruction: Instruction,
+    pc: polkavm_common::program::ProgramCounter,
+    step_count: u64,
+    regs: [u64; Reg::ALL.len()],
+}
+
+impl PendingStep {
+    fn capture(
+        instruction: Instruction,
+        pc: polkavm_common::program::ProgramCounter,
+        step_count: u64,
+        instance: &polkavm::RawInstance,
+    ) -> Self {
+        let mut regs = [0; Reg::ALL.len()];
+        for reg in Reg::ALL {
+            regs[reg as usize] = instance.reg(reg);
+        }
+        Self {
+            instruction,
+            pc,
+            step_count,
+            regs,
+        }
+    }
+
+    fn reg(&self, reg: Reg) -> u64 {
+        self.regs[reg as usize]
+    }
+}
+
+/// The frame change one instruction makes on the shadow call stack.
+#[derive(Debug, PartialEq, Eq)]
+enum FrameTransition {
+    None,
+    /// A call into the named function, which starts at `pc` when the
+    /// target is code.
+    Call {
+        name: String,
+        pc: Option<u32>,
+    },
+    /// Returns from this many frames, innermost first.
+    Return(usize),
+}
+
+/// The call-frame tracking both step loops share: the shadow call stack,
+/// driven only by instructions known to have run.
+///
+/// Each reported step is held (`PendingStep`) until the next interrupt.
+/// PolkaVM reports a basic block's first instruction before it charges
+/// the block's gas, so `NotEnoughGas` means the held instruction never
+/// ran and changes no frame; any other interrupt means it ran (or, for
+/// `Trap` and `Segfault`, was attempted and faulted). Registers are
+/// captured when the step is reported: they are the instruction's inputs.
+struct FrameTracker {
+    stack: ShadowCallStack,
+    pending: Option<PendingStep>,
+}
+
+impl FrameTracker {
+    /// Tracking for an entry point whose own frame returns to
+    /// `entry_return_address` (the RA the host set).
+    fn new(entry_return_address: u32, jump_table: Vec<u32>, unfused_returns: HashSet<u32>) -> Self {
+        Self {
+            stack: ShadowCallStack {
+                frames: vec![Some(entry_return_address)],
+                jump_table,
+                unfused_returns,
+            },
+            pending: None,
+        }
+    }
+
+    /// A step was reported for `instruction` (when it has one) at `pc`.
+    fn report_step(
+        &mut self,
+        instruction: Option<Instruction>,
+        pc: polkavm_common::program::ProgramCounter,
+        step_count: u64,
+        instance: &polkavm::RawInstance,
+    ) {
+        self.pending = instruction
+            .map(|instruction| PendingStep::capture(instruction, pc, step_count, instance));
+    }
+
+    /// `interrupt` came after the held step: when its instruction ran, the
+    /// step and the frame change it made.
+    fn settle(&mut self, interrupt: &InterruptKind) -> Option<(PendingStep, FrameTransition)> {
+        let step = self.pending.take()?;
+        if matches!(interrupt, InterruptKind::NotEnoughGas) {
+            return None;
+        }
+        let transition = self
+            .stack
+            .transition(&step.instruction, |reg| step.reg(reg));
+        Some((step, transition))
+    }
+
+    /// A frame entered without a call instruction (see
+    /// `ShadowCallStack::enter_without_call`); `ra` is RA on entry.
+    fn enter_without_call(&mut self, ra: u32) {
+        self.stack.enter_without_call(ra);
+    }
+
+    /// Close every open frame, when execution ends; how many there were.
+    fn close_all(&mut self) -> usize {
+        self.stack.close_all()
+    }
+}
+
 /// The main tracer struct that captures PolkaVM execution traces.
 pub struct PolkaVmTracer {
     writer: Box<dyn TraceWriter + Send>,
@@ -152,18 +456,16 @@ impl PolkaVmTracer {
             .instructions()
             .map(|parsed| (parsed.offset.0, parsed.kind))
             .collect();
+        let jump_table: Vec<u32> = blob.jump_table().into_iter().map(|pc| pc.0).collect();
 
         // -- 3. Create engine and module with step tracing -------------------------------
         let engine_config = Config::from_env()
             .map_err(|e| eyre!("failed to parse PolkaVM config from environment: {e}"))?;
 
-        // Optional opt-in dynamic paging: a thread-local override
-        // (set by tests via `set_thread_local_dynamic_paging`) toggles
-        // on PolkaVM's dynamic paging.  When enabled, out-of-bounds
-        // memory accesses surface as `InterruptKind::Segfault` with the
-        // offending page address; when disabled (the default), they
-        // collapse onto the generic `Trap` arm.  Tests that exercise
-        // the dedicated segfault taxonomy enable it here.
+        // Dynamic paging stays off, the memory model pallet-revive runs
+        // contracts under: an out-of-bounds access is then a `Trap`
+        // (reported as `polkavm_segfault` by the Trap arm), never an
+        // `InterruptKind::Segfault`.
         let engine = Engine::new(&engine_config)
             .map_err(|e| eyre!("failed to create PolkaVM engine: {e}"))?;
 
@@ -327,6 +629,7 @@ impl PolkaVmTracer {
                 debug,
                 &source_mapper,
                 &instruction_at_pc,
+                jump_table,
                 blob_path,
                 &mut registered_paths,
             )?;
@@ -359,6 +662,7 @@ impl PolkaVmTracer {
                 &source_mapper,
                 &variable_info,
                 &instruction_at_pc,
+                jump_table,
                 blob_path,
                 &mut registered_paths,
             )?;
@@ -392,6 +696,7 @@ impl PolkaVmTracer {
         debug: &ElfDebugInfo,
         source_mapper: &SourceMapper,
         instruction_at_pc: &HashMap<u32, Instruction>,
+        jump_table: Vec<u32>,
         blob_path: &Path,
         registered_paths: &mut HashSet<PathBuf>,
     ) -> Result<()> {
@@ -494,11 +799,138 @@ impl PolkaVmTracer {
         });
 
         let arg_regs = [Reg::A0, Reg::A1, Reg::A2, Reg::A3, Reg::A4, Reg::A5];
+        // The shadow call stack the bytecode loop uses too, so both follow
+        // the same calls and returns (see `FrameTracker`). Its frames
+        // pair one-to-one with `frames`.
+        let mut tracker = FrameTracker::new(
+            instance.reg(Reg::RA) as u32,
+            jump_table,
+            unfused_call_returns(instruction_at_pc),
+        );
 
         loop {
             let interrupt = instance
                 .run()
                 .map_err(|e| eyre!("PolkaVM execution error: {e}"))?;
+
+            // The frame change of the step before, if its instruction ran.
+            // The registers and memory read here are those after it ran: a
+            // call or return changes only RA and the PC, so the arguments,
+            // the return value and the stack are as they were.
+            if let Some((step, transition)) = tracker.settle(&interrupt) {
+                let elf_loc = debug.source_at_pc(step.pc.0);
+                match transition {
+                    FrameTransition::Call { pc: target, .. } => {
+                        // Flush any locals updated right before the call.
+                        if let (Some(frame), Some((sec, off))) = (frames.last_mut(), elf_loc)
+                            && let Some((_, pl, _)) = frame.last_line.as_ref()
+                        {
+                            let pl = *pl;
+                            flush_frame_locals(
+                                &mut *self.writer,
+                                &mut type_cache,
+                                frame,
+                                instance,
+                                sec,
+                                off,
+                                pl,
+                                true,
+                                false,
+                            );
+                        }
+
+                        let callee_idx = target.and_then(|pc| debug.function_at_pc(pc));
+                        let callee_is_user = callee_idx.is_some_and(is_user_func);
+                        if callee_is_user {
+                            let fidx = callee_idx.unwrap();
+                            let func = &debug.functions[fidx];
+                            let decl_path = debug
+                                .function_decl_path(fidx)
+                                .unwrap_or_else(|| blob_path.to_path_buf());
+                            ensure_path_with_line_lengths(
+                                &mut *self.writer,
+                                &decl_path,
+                                registered_paths,
+                            );
+
+                            // Stage real Rust parameter arguments from A0..A5 before Call.
+                            let mut reg_idx = 0usize;
+                            for param in func.variables.iter().filter(|v| v.is_parameter) {
+                                let sz = type_byte_size(&param.ty) as usize;
+                                if sz == 0 || sz > 4 || reg_idx >= arg_regs.len() {
+                                    reg_idx += sz.div_ceil(4).max(1);
+                                    continue;
+                                }
+                                let raw = instance.reg(arg_regs[reg_idx]) as u32;
+                                let bytes = raw.to_le_bytes();
+                                if let Some(val) = decode_value(
+                                    &param.ty,
+                                    &bytes[..sz],
+                                    &mut *self.writer,
+                                    &mut type_cache,
+                                ) {
+                                    let _ = TraceWriter::arg(&mut *self.writer, &param.name, val);
+                                }
+                                reg_idx += 1;
+                            }
+
+                            let callee_fn_id = TraceWriter::ensure_function_id(
+                                &mut *self.writer,
+                                &func.name,
+                                &decl_path,
+                                Line(func.decl_line as i64),
+                            );
+                            TraceWriter::register_call(&mut *self.writer, callee_fn_id, vec![]);
+                        }
+                        frames.push(ActiveFrame {
+                            func_idx: callee_idx,
+                            entry_sp: instance.reg(Reg::SP),
+                            frame_allocated: false,
+                            entered_body: false,
+                            emitted_call: callee_is_user,
+                            last_values: HashMap::new(),
+                            last_line: None,
+                        });
+                    }
+                    FrameTransition::Return(closed) => {
+                        for _ in 0..closed {
+                            if let Some(mut popped) = frames.pop()
+                                && popped.emitted_call
+                            {
+                                if let (Some((sec, off)), Some((_, pl, _))) =
+                                    (elf_loc, popped.last_line.as_ref())
+                                {
+                                    let pl = *pl;
+                                    flush_frame_locals(
+                                        &mut *self.writer,
+                                        &mut type_cache,
+                                        &mut popped,
+                                        instance,
+                                        sec,
+                                        off,
+                                        pl,
+                                        true,
+                                        false,
+                                    );
+                                }
+                                let ret_val = popped
+                                    .func_idx
+                                    .and_then(|fidx| {
+                                        debug.decode_return_value(
+                                            fidx,
+                                            instance,
+                                            &mut *self.writer,
+                                            &mut type_cache,
+                                        )
+                                    })
+                                    .unwrap_or(NONE_VALUE);
+                                TraceWriter::register_return(&mut *self.writer, ret_val);
+                            }
+                        }
+                    }
+                    FrameTransition::None => {}
+                }
+            }
 
             match interrupt {
                 InterruptKind::Step => {
@@ -537,6 +969,7 @@ impl PolkaVmTracer {
                                 Line(func.decl_line as i64),
                             );
                             TraceWriter::register_call(&mut *self.writer, fn_id, vec![]);
+                            tracker.enter_without_call(instance.reg(Reg::RA) as u32);
                             frames.push(ActiveFrame {
                                 func_idx: Some(fidx),
                                 entry_sp: instance.reg(Reg::SP),
@@ -626,127 +1059,14 @@ impl PolkaVmTracer {
                         }
                     }
 
-                    // Handle subroutine calls & returns.
-                    if let Some(instruction) = instruction_at_pc.get(&pc.0) {
-                        match *instruction {
-                            Instruction::load_imm_and_jump(_ra, _value, target) => {
-                                // Flush any locals updated right before the call.
-                                if let (Some(frame), Some((sec, off))) =
-                                    (frames.last_mut(), elf_loc)
-                                    && let Some((_, pl, _)) = frame.last_line.as_ref()
-                                {
-                                    let pl = *pl;
-                                    flush_frame_locals(
-                                        &mut *self.writer,
-                                        &mut type_cache,
-                                        frame,
-                                        instance,
-                                        sec,
-                                        off,
-                                        pl,
-                                        true,
-                                        false,
-                                    );
-                                }
-
-                                let callee_idx = debug.function_at_pc(target);
-                                let callee_is_user = callee_idx.is_some_and(is_user_func);
-                                if callee_is_user {
-                                    let fidx = callee_idx.unwrap();
-                                    let func = &debug.functions[fidx];
-                                    let decl_path = debug
-                                        .function_decl_path(fidx)
-                                        .unwrap_or_else(|| blob_path.to_path_buf());
-                                    ensure_path_with_line_lengths(
-                                        &mut *self.writer,
-                                        &decl_path,
-                                        registered_paths,
-                                    );
-
-                                    // Stage real Rust parameter arguments from A0..A5 before Call.
-                                    let mut reg_idx = 0usize;
-                                    for param in func.variables.iter().filter(|v| v.is_parameter) {
-                                        let sz = type_byte_size(&param.ty) as usize;
-                                        if sz == 0 || sz > 4 || reg_idx >= arg_regs.len() {
-                                            reg_idx += sz.div_ceil(4).max(1);
-                                            continue;
-                                        }
-                                        let raw = instance.reg(arg_regs[reg_idx]) as u32;
-                                        let bytes = raw.to_le_bytes();
-                                        if let Some(val) = decode_value(
-                                            &param.ty,
-                                            &bytes[..sz],
-                                            &mut *self.writer,
-                                            &mut type_cache,
-                                        ) {
-                                            let _ = TraceWriter::arg(
-                                                &mut *self.writer,
-                                                &param.name,
-                                                val,
-                                            );
-                                        }
-                                        reg_idx += 1;
-                                    }
-
-                                    let callee_fn_id = TraceWriter::ensure_function_id(
-                                        &mut *self.writer,
-                                        &func.name,
-                                        &decl_path,
-                                        Line(func.decl_line as i64),
-                                    );
-                                    TraceWriter::register_call(
-                                        &mut *self.writer,
-                                        callee_fn_id,
-                                        vec![],
-                                    );
-                                }
-                                frames.push(ActiveFrame {
-                                    func_idx: callee_idx,
-                                    entry_sp: instance.reg(Reg::SP),
-                                    frame_allocated: false,
-                                    entered_body: false,
-                                    emitted_call: callee_is_user,
-                                    last_values: HashMap::new(),
-                                    last_line: None,
-                                });
-                            }
-                            Instruction::jump_indirect(base, _offset) if base.get() == Reg::RA => {
-                                if let Some(mut popped) = frames.pop()
-                                    && popped.emitted_call
-                                {
-                                    if let (Some((sec, off)), Some((_, pl, _))) =
-                                        (elf_loc, popped.last_line.as_ref())
-                                    {
-                                        let pl = *pl;
-                                        flush_frame_locals(
-                                            &mut *self.writer,
-                                            &mut type_cache,
-                                            &mut popped,
-                                            instance,
-                                            sec,
-                                            off,
-                                            pl,
-                                            true,
-                                            false,
-                                        );
-                                    }
-                                    let ret_val = popped
-                                        .func_idx
-                                        .and_then(|fidx| {
-                                            debug.decode_return_value(
-                                                fidx,
-                                                instance,
-                                                &mut *self.writer,
-                                                &mut type_cache,
-                                            )
-                                        })
-                                        .unwrap_or(NONE_VALUE);
-                                    TraceWriter::register_return(&mut *self.writer, ret_val);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                    // Hold this step's frame change until the next interrupt
+                    // shows its instruction ran.
+                    tracker.report_step(
+                        instruction_at_pc.get(&pc.0).copied(),
+                        pc,
+                        step_count,
+                        instance,
+                    );
                 }
                 InterruptKind::Finished => {
                     // Close any remaining user frames cleanly with their return value.
@@ -829,6 +1149,13 @@ impl PolkaVmTracer {
                             "unhandled_host_function",
                             &format!("name={display_name} index={index}"),
                         );
+                        // Close the frames still open, as the Trap, Segfault and
+                        // NotEnoughGas arms do.
+                        while let Some(popped) = frames.pop() {
+                            if popped.emitted_call {
+                                TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+                            }
+                        }
                         break;
                     }
                 }
@@ -848,6 +1175,10 @@ impl PolkaVmTracer {
                     break;
                 }
                 InterruptKind::Segfault(segfault) => {
+                    // Reachable only with dynamic paging, which the recorder
+                    // leaves off, as pallet-revive does: under static paging an
+                    // out-of-bounds access is a `Trap` (the arm above). The
+                    // payload carries the page PolkaVM reports.
                     TraceWriter::register_special_event(
                         &mut *self.writer,
                         EventLogKind::Error,
@@ -888,12 +1219,14 @@ impl PolkaVmTracer {
     }
 
     /// Run the step loop, processing each instruction and emitting trace events.
+    #[allow(clippy::too_many_arguments)]
     fn run_step_loop(
         &mut self,
         instance: &mut polkavm::RawInstance,
         source_mapper: &SourceMapper,
         variable_info: &DwarfVariableInfo,
         instruction_at_pc: &HashMap<u32, Instruction>,
+        jump_table: Vec<u32>,
         blob_path: &Path,
         registered_paths: &mut HashSet<PathBuf>,
     ) -> Result<()> {
@@ -901,11 +1234,24 @@ impl PolkaVmTracer {
         let args_seq_type_id = self.args_seq_type_id.unwrap();
         let mut step_count: u64 = 0;
         let mut prev_line: Option<(PathBuf, u32, Option<u32>)> = None;
+        // The entry point's own frame (the `register_call` emitted by the
+        // caller) returns to the address the host put in RA.
+        let mut frames = FrameTracker::new(
+            instance.reg(Reg::RA) as u32,
+            jump_table,
+            unfused_call_returns(instruction_at_pc),
+        );
 
         loop {
             let interrupt = instance
                 .run()
                 .map_err(|e| eyre!("PolkaVM execution error: {e}"))?;
+
+            // The effects of the step before, if its instruction ran.
+            if let Some((step, transition)) = frames.settle(&interrupt) {
+                let trapped = matches!(interrupt, InterruptKind::Trap | InterruptKind::Segfault(_));
+                self.apply_step_effects(&step, transition, trapped, blob_path);
+            }
 
             match interrupt {
                 InterruptKind::Step => {
@@ -966,292 +1312,39 @@ impl PolkaVmTracer {
                     );
 
                     // Detect in-program subroutine call / return patterns
-                    // and synthesise Call / Return trace events for them.
+                    // and synthesise Call / Return trace events for them,
+                    // against the shadow call stack (see `ShadowCallStack`):
                     //
-                    // PolkaVM has no native "call" or "ret" opcode — by
-                    // convention RISC-V-style ABIs use:
-                    //
-                    //   * `load_imm_and_jump(RA, ret_pc, callee_pc)` to
-                    //     "set RA = ret_pc; jump to callee_pc" — i.e. a
-                    //     function call that lets the callee return via
-                    //     `jump_indirect(RA, 0)`.
-                    //   * `jump_indirect(RA, 0)` (also spelt `ret`) to
-                    //     return to whatever address sits in RA.
+                    //   * `load_imm_and_jump(RA, ret, callee)` and
+                    //     `load_imm_and_jump_indirect(RA, base, ret, off)`
+                    //     link `ret` into RA and jump: a call returning
+                    //     to `ret`.
+                    //   * a `jump_indirect(RA, _)` whose target is the
+                    //     return address of an open frame returns from
+                    //     that frame (and from any frames above it).
+                    //   * any other `jump_indirect(RA, _)` jumps to an
+                    //     address the program computed into RA: computed
+                    //     dispatch, a call. Other indirect jumps (jump
+                    //     tables, computed goto) stay plain steps.
                     //
                     // Step tracing fires *before* the instruction at PC
-                    // executes, so we emit the Call before the jump
-                    // happens (next Step lands at the callee) and the
-                    // Return before the ret-jump happens (next Step
-                    // lands at the return PC, or `Finished` if RA pointed
-                    // outside the program).
-                    //
-                    // Pre-fix the recorder ignored these patterns entirely:
-                    // `counts.calls` was 0 for every blob that didn't go
-                    // through `ecalli`, even when the bytecode contained
-                    // a deep in-program subroutine chain.  See
-                    // `tests/test_recorder_coverage.rs::
-                    //  test_in_program_nested_subroutines_emit_call_events`
-                    // for the regression pin.
-                    if let Some(instruction) = instruction_at_pc.get(&pc.0) {
-                        match *instruction {
-                            Instruction::load_imm_and_jump(_ra, _value, target) => {
-                                let callee_name = format!("fn_at_pc_{target}");
-                                let callee_fn_id = TraceWriter::ensure_function_id(
-                                    &mut *self.writer,
-                                    &callee_name,
-                                    blob_path,
-                                    Line(0),
-                                );
-                                TraceWriter::register_call(&mut *self.writer, callee_fn_id, vec![]);
-                            }
-                            Instruction::jump_indirect(base, _offset) => {
-                                // Treat `jump_indirect(RA, _)` as a return.
-                                // Other indirect jumps (computed-goto /
-                                // jump-table dispatch) are not call/return
-                                // boundaries and are left as plain steps.
-                                if base.get() == Reg::RA {
-                                    TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
-                                }
-                            }
-
-                            // Divide-by-zero detection.
-                            //
-                            // PolkaVM follows RISC-V semantics for div/rem:
-                            // division by zero does NOT trap — it returns
-                            // u32::MAX (unsigned) or -1 (signed); modulo
-                            // by zero returns the dividend.  See
-                            // `polkavm-common/src/operation.rs::divu/div/
-                            //  remu/rem`.
-                            //
-                            // To surface the distinct error taxonomy
-                            // requested by M12 the recorder inspects the
-                            // divisor register *before* the instruction
-                            // executes and emits a `polkavm_divide_by_zero`
-                            // EventLogKind::Error special event when it is
-                            // zero.  Execution continues with the RISC-V
-                            // sentinel result so the rest of the trace
-                            // remains intact; the event surfaces in
-                            // ct-print --full as a single Error io entry.
-                            Instruction::div_unsigned_32(_d, _s1, s2)
-                            | Instruction::div_unsigned_64(_d, _s1, s2)
-                            | Instruction::div_signed_32(_d, _s1, s2)
-                            | Instruction::div_signed_64(_d, _s1, s2)
-                            | Instruction::rem_unsigned_32(_d, _s1, s2)
-                            | Instruction::rem_unsigned_64(_d, _s1, s2)
-                            | Instruction::rem_signed_32(_d, _s1, s2)
-                            | Instruction::rem_signed_64(_d, _s1, s2) => {
-                                let divisor_reg = s2.get();
-                                if instance.reg(divisor_reg) == 0 {
-                                    TraceWriter::register_special_event(
-                                        &mut *self.writer,
-                                        EventLogKind::Error,
-                                        "polkavm_divide_by_zero",
-                                        &format!(
-                                            "step={step_count} pc={:?} divisor_reg={:?}",
-                                            instance.program_counter(),
-                                            divisor_reg,
-                                        ),
-                                    );
-                                }
-                            }
-
-                            // Misaligned-access detection.
-                            //
-                            // PolkaVM permits unaligned memory access (it
-                            // does NOT enforce alignment), but the spec
-                            // wants the trace to surface the distinct
-                            // taxonomy when a load/store happens at an
-                            // address that is not a multiple of the
-                            // element size.  The recorder reads the base
-                            // register / immediate offset, computes the
-                            // effective address, and emits a
-                            // `polkavm_misaligned_access` EventLogKind::Error
-                            // special event when the alignment is wrong.
-                            // Execution continues — PolkaVM handles the
-                            // unaligned access transparently.
-                            Instruction::load_u16(_d, imm) => {
-                                detect_misalign(
-                                    &mut *self.writer,
-                                    instance,
-                                    step_count,
-                                    "load_u16",
-                                    None,
-                                    imm,
-                                    2,
-                                );
-                            }
-                            Instruction::load_i16(_d, imm) => {
-                                detect_misalign(
-                                    &mut *self.writer,
-                                    instance,
-                                    step_count,
-                                    "load_i16",
-                                    None,
-                                    imm,
-                                    2,
-                                );
-                            }
-                            Instruction::load_u32(_d, imm) => {
-                                detect_misalign(
-                                    &mut *self.writer,
-                                    instance,
-                                    step_count,
-                                    "load_u32",
-                                    None,
-                                    imm,
-                                    4,
-                                );
-                            }
-                            Instruction::load_i32(_d, imm) => {
-                                detect_misalign(
-                                    &mut *self.writer,
-                                    instance,
-                                    step_count,
-                                    "load_i32",
-                                    None,
-                                    imm,
-                                    4,
-                                );
-                            }
-                            Instruction::load_u64(_d, imm) => {
-                                detect_misalign(
-                                    &mut *self.writer,
-                                    instance,
-                                    step_count,
-                                    "load_u64",
-                                    None,
-                                    imm,
-                                    8,
-                                );
-                            }
-                            Instruction::store_u16(_s, imm) => {
-                                detect_misalign(
-                                    &mut *self.writer,
-                                    instance,
-                                    step_count,
-                                    "store_u16",
-                                    None,
-                                    imm,
-                                    2,
-                                );
-                            }
-                            Instruction::store_u32(_s, imm) => {
-                                detect_misalign(
-                                    &mut *self.writer,
-                                    instance,
-                                    step_count,
-                                    "store_u32",
-                                    None,
-                                    imm,
-                                    4,
-                                );
-                            }
-                            Instruction::store_u64(_s, imm) => {
-                                detect_misalign(
-                                    &mut *self.writer,
-                                    instance,
-                                    step_count,
-                                    "store_u64",
-                                    None,
-                                    imm,
-                                    8,
-                                );
-                            }
-                            Instruction::load_indirect_u16(_d, base, offset) => {
-                                detect_misalign(
-                                    &mut *self.writer,
-                                    instance,
-                                    step_count,
-                                    "load_indirect_u16",
-                                    Some(base.get()),
-                                    offset,
-                                    2,
-                                );
-                            }
-                            Instruction::load_indirect_i16(_d, base, offset) => {
-                                detect_misalign(
-                                    &mut *self.writer,
-                                    instance,
-                                    step_count,
-                                    "load_indirect_i16",
-                                    Some(base.get()),
-                                    offset,
-                                    2,
-                                );
-                            }
-                            Instruction::load_indirect_u32(_d, base, offset) => {
-                                detect_misalign(
-                                    &mut *self.writer,
-                                    instance,
-                                    step_count,
-                                    "load_indirect_u32",
-                                    Some(base.get()),
-                                    offset,
-                                    4,
-                                );
-                            }
-                            Instruction::load_indirect_i32(_d, base, offset) => {
-                                detect_misalign(
-                                    &mut *self.writer,
-                                    instance,
-                                    step_count,
-                                    "load_indirect_i32",
-                                    Some(base.get()),
-                                    offset,
-                                    4,
-                                );
-                            }
-                            Instruction::load_indirect_u64(_d, base, offset) => {
-                                detect_misalign(
-                                    &mut *self.writer,
-                                    instance,
-                                    step_count,
-                                    "load_indirect_u64",
-                                    Some(base.get()),
-                                    offset,
-                                    8,
-                                );
-                            }
-                            Instruction::store_indirect_u16(_s, base, offset) => {
-                                detect_misalign(
-                                    &mut *self.writer,
-                                    instance,
-                                    step_count,
-                                    "store_indirect_u16",
-                                    Some(base.get()),
-                                    offset,
-                                    2,
-                                );
-                            }
-                            Instruction::store_indirect_u32(_s, base, offset) => {
-                                detect_misalign(
-                                    &mut *self.writer,
-                                    instance,
-                                    step_count,
-                                    "store_indirect_u32",
-                                    Some(base.get()),
-                                    offset,
-                                    4,
-                                );
-                            }
-                            Instruction::store_indirect_u64(_s, base, offset) => {
-                                detect_misalign(
-                                    &mut *self.writer,
-                                    instance,
-                                    step_count,
-                                    "store_indirect_u64",
-                                    Some(base.get()),
-                                    offset,
-                                    8,
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
+                    // executes, so the registers captured here are the
+                    // instruction's inputs. The Call / Return and error
+                    // events hold only if the instruction runs, so they
+                    // are applied when the next interrupt shows it did
+                    // (see `PendingStep`): after this step's variables and
+                    // before the next step, which lands in the callee or
+                    // back in the caller.
+                    frames.report_step(
+                        instruction_at_pc.get(&pc.0).copied(),
+                        pc,
+                        step_count,
+                        instance,
+                    );
                 }
                 InterruptKind::Finished => {
-                    // Emit the final return.
-                    TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+                    // The entry point's frame closed when it jumped back
+                    // to the host; frames still open close below.
                     eprintln!("Execution finished after {} steps", step_count);
 
                     // Capture return value from A0.
@@ -1274,20 +1367,20 @@ impl PolkaVmTracer {
                     //     when dynamic paging is not enabled — see
                     //     `InterruptKind::Trap` docs).  Emit a dedicated
                     //     `polkavm_segfault` Error special event with
-                    //     the offending effective address, matching the
-                    //     metadata schema of the dynamic-paging
-                    //     Segfault arm above.
+                    //     the offending effective address and access
+                    //     size (`address=`, `access_size=`; the
+                    //     dynamic-paging Segfault arm below reports
+                    //     PolkaVM's `page_address=` and `page_size=`
+                    //     instead).
                     //   * Otherwise, fall back to the generic
                     //     `polkavm_trap` event (e.g. `trap` instruction
                     //     deliberately executed, invalid opcode).
                     //
-                    // The M12 sbrk-out-of-bounds fixture pins this
-                    // behaviour: `tests/test_recorder_coverage.rs::
-                    //  test_sbrk_out_of_bounds_via_ct_print_full`.
+                    // The sbrk out-of-bounds coverage fixture pins this behaviour.
                     let trap_pc = instance.program_counter();
                     let memory_access_info = trap_pc
                         .and_then(|pc| instruction_at_pc.get(&pc.0))
-                        .and_then(|instr| describe_memory_access(*instr, instance));
+                        .and_then(|instr| describe_memory_access(*instr, |reg| instance.reg(reg)));
 
                     if let Some((op_name, effective_addr, access_size)) = memory_access_info {
                         TraceWriter::register_special_event(
@@ -1296,8 +1389,8 @@ impl PolkaVmTracer {
                             "polkavm_segfault",
                             &format!(
                                 "step={step_count} pc={trap_pc:?} op={op_name} \
-                                 page_address={effective_addr:#x} \
-                                 page_size={access_size} write_protected=false"
+                                 address={effective_addr:#x} \
+                                 access_size={access_size} write_protected=false"
                             ),
                         );
                     } else {
@@ -1308,7 +1401,6 @@ impl PolkaVmTracer {
                             &format!("step={step_count} pc={trap_pc:?}"),
                         );
                     }
-                    TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
                     break;
                 }
                 InterruptKind::Ecalli(index) => {
@@ -1481,26 +1573,15 @@ impl PolkaVmTracer {
                                 &format!("beneficiary_ptr={:#x}", instance.reg(Reg::A0)),
                             );
                         }
-                        19 => {
-                            // seal_hash_keccak_256(input_ptr, input_len, output_ptr)
+                        18..=21 => {
+                            // seal_hash_sha2_256 (18), seal_hash_keccak_256
+                            // (19), seal_hash_blake2_256 (20) and
+                            // seal_hash_blake2_128 (21) share one ABI:
+                            // (input_ptr, input_len, output_ptr).
                             TraceWriter::register_special_event(
                                 &mut *self.writer,
                                 EventLogKind::TraceLogEvent,
-                                "seal_hash_keccak_256",
-                                &format!(
-                                    "input_ptr={:#x} input_len={} output_ptr={:#x}",
-                                    instance.reg(Reg::A0),
-                                    instance.reg(Reg::A1),
-                                    instance.reg(Reg::A2),
-                                ),
-                            );
-                        }
-                        20 => {
-                            // seal_hash_blake2_256(input_ptr, input_len, output_ptr)
-                            TraceWriter::register_special_event(
-                                &mut *self.writer,
-                                EventLogKind::TraceLogEvent,
-                                "seal_hash_blake2_256",
+                                &seal_name,
                                 &format!(
                                     "input_ptr={:#x} input_len={} output_ptr={:#x}",
                                     instance.reg(Reg::A0),
@@ -1568,12 +1649,11 @@ impl PolkaVmTracer {
                     // than dropping it silently (mirrors Cairo 1.50
                     // CairoPanic and Fuel 1.53 Panic/Revert routing).
                     //
-                    // The metadata content carries the offending page
-                    // address and page size, which the M12 segfault
-                    // fixture (`tests/test_recorder_coverage.rs::
-                    //  test_sbrk_out_of_bounds_via_ct_print_full`) pins
-                    // strictly so a future regression that drops the
-                    // segfault details surfaces immediately.
+                    // Reachable only with dynamic paging, which the
+                    // recorder leaves off, as pallet-revive does: under
+                    // static paging an out-of-bounds access is a `Trap`,
+                    // reported above as `polkavm_segfault` too. The
+                    // payload carries the page PolkaVM reports.
                     TraceWriter::register_special_event(
                         &mut *self.writer,
                         EventLogKind::Error,
@@ -1587,7 +1667,6 @@ impl PolkaVmTracer {
                             segfault.is_write_protected,
                         ),
                     );
-                    TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
                     break;
                 }
                 InterruptKind::NotEnoughGas => {
@@ -1598,13 +1677,107 @@ impl PolkaVmTracer {
                         "polkavm_out_of_gas",
                         &format!("step={step_count}"),
                     );
-                    TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
                     break;
                 }
             }
         }
 
+        // However execution ended, every frame still open on the shadow
+        // call stack (the entry point's included, when it did not return
+        // to the host) gets exactly one Return, so the trace's calls and
+        // returns balance and a trap closes every frame it unwound.
+        for _ in 0..frames.close_all() {
+            TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+        }
+
         Ok(())
+    }
+
+    /// Apply the trace effects of a step whose instruction ran: its
+    /// frame change (`transition`), and the divide-by-zero and
+    /// misaligned-access events. `trapped` says the instruction faulted
+    /// (the interrupt after it was a `Trap` or `Segfault`), so execution
+    /// did not continue past it.
+    fn apply_step_effects(
+        &mut self,
+        step: &PendingStep,
+        transition: FrameTransition,
+        trapped: bool,
+        blob_path: &Path,
+    ) {
+        match transition {
+            FrameTransition::Call { name, .. } => {
+                let callee_fn_id =
+                    TraceWriter::ensure_function_id(&mut *self.writer, &name, blob_path, Line(0));
+                TraceWriter::register_call(&mut *self.writer, callee_fn_id, vec![]);
+            }
+            FrameTransition::Return(closed) => {
+                for _ in 0..closed {
+                    TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
+                }
+            }
+            FrameTransition::None => {}
+        }
+
+        // Divide-by-zero detection.
+        //
+        // PolkaVM follows RISC-V's M extension, which defines division by
+        // zero: the quotient is all ones (u32::MAX / -1 at 32 bits) and
+        // the remainder is the dividend. Nothing traps, but in compiled
+        // code it is almost always a bug, so the trace raises a
+        // `polkavm_divide_by_zero` Error event (from the divisor before
+        // the instruction runs) saying execution continued, with the
+        // defined result at the operation's width. A 32-bit division
+        // reads only the low 32 bits of its operands, so its divisor is
+        // zero when those are.
+        if let Some((dividend, divisor, remainder, wide)) = division_operands(step.instruction)
+            && step.reg(divisor) & operand_mask(wide) == 0
+        {
+            let mask = operand_mask(wide);
+            let result = if remainder {
+                step.reg(dividend) & mask
+            } else {
+                mask
+            };
+            TraceWriter::register_special_event(
+                &mut *self.writer,
+                EventLogKind::Error,
+                "polkavm_divide_by_zero",
+                &format!(
+                    "step={} pc={:?} divisor_reg={:?} trapped=false result={result:#x}",
+                    step.step_count,
+                    Some(step.pc),
+                    divisor,
+                ),
+            );
+        }
+
+        // Misaligned-access detection.
+        //
+        // PolkaVM permits unaligned memory access (it does
+        // NOT enforce alignment), but the trace surfaces a
+        // load or store at an address that is not a
+        // multiple of its width as a distinct
+        // `polkavm_misaligned_access` EventLogKind::Error
+        // event. Execution continues — PolkaVM performs the
+        // unaligned access transparently — unless the access
+        // also faulted (`trapped`), which the fault's own
+        // event then reports at the same step.
+        if let Some((op_name, addr, size)) =
+            describe_memory_access(step.instruction, |reg| step.reg(reg))
+            && size > 1
+            && addr & (size - 1) != 0
+        {
+            TraceWriter::register_special_event(
+                &mut *self.writer,
+                EventLogKind::Error,
+                "polkavm_misaligned_access",
+                &format!(
+                    "step={} op={op_name} addr={addr:#x} size={size} trapped={trapped}",
+                    step.step_count
+                ),
+            );
+        }
     }
 
     /// Emit the current register values as trace variables.
@@ -1763,38 +1936,24 @@ fn register_path_with_table(
     }
 }
 
-/// Detect a misaligned PolkaVM load/store and emit a
-/// `polkavm_misaligned_access` EventLogKind::Error special event if so.
-///
-/// PolkaVM does not enforce alignment — unaligned accesses succeed and
-/// are handled in software — but the M12 fixtures want this distinct
-/// taxonomy surfaced as an `Error` io entry in the trace so downstream
-/// tooling can tell it apart from a plain panic / trap.
-///
-/// `base_reg` carries the address-base register for the `*_indirect_*`
-/// family; for the direct `load_uN` / `store_uN` family it is `None` and
-/// the effective address is simply the immediate operand (PolkaVM
-/// encodes those as absolute addresses).
-fn detect_misalign(
-    writer: &mut dyn TraceWriter,
-    instance: &polkavm::RawInstance,
-    step_count: u64,
-    op_name: &str,
-    base_reg: Option<Reg>,
-    imm_offset: u32,
-    access_size: u32,
-) {
-    let base_val = base_reg.map(|r| instance.reg(r)).unwrap_or(0);
-    let effective_addr = base_val.wrapping_add(imm_offset as u64);
-    #[allow(clippy::manual_is_multiple_of)]
-    if access_size > 1 && effective_addr % access_size as u64 != 0 {
-        TraceWriter::register_special_event(
-            writer,
-            EventLogKind::Error,
-            "polkavm_misaligned_access",
-            &format!("step={step_count} op={op_name} addr={effective_addr:#x} size={access_size}"),
-        );
-    }
+/// The bits of a register a 32-bit (`wide == false`) or 64-bit operation
+/// reads and writes.
+fn operand_mask(wide: bool) -> u64 {
+    if wide { u64::MAX } else { u64::from(u32::MAX) }
+}
+
+/// The dividend and divisor registers of a division or remainder, whether
+/// it is a remainder, and whether it works on 64 bits.
+fn division_operands(instruction: Instruction) -> Option<(Reg, Reg, bool, bool)> {
+    use Instruction::*;
+    let (s1, s2, remainder, wide) = match instruction {
+        div_unsigned_32(_, s1, s2) | div_signed_32(_, s1, s2) => (s1, s2, false, false),
+        div_unsigned_64(_, s1, s2) | div_signed_64(_, s1, s2) => (s1, s2, false, true),
+        rem_unsigned_32(_, s1, s2) | rem_signed_32(_, s1, s2) => (s1, s2, true, false),
+        rem_unsigned_64(_, s1, s2) | rem_signed_64(_, s1, s2) => (s1, s2, true, true),
+        _ => return None,
+    };
+    Some((s1.get(), s2.get(), remainder, wide))
 }
 
 /// If `instruction` is a memory load/store, return the operation name,
@@ -1804,12 +1963,16 @@ fn detect_misalign(
 /// off) from a deliberate `trap` instruction or invalid opcode.
 fn describe_memory_access(
     instruction: Instruction,
-    instance: &polkavm::RawInstance,
-) -> Option<(&'static str, u64, u32)> {
-    let direct = |op_name, imm: u32, size: u32| Some((op_name, imm as u64, size));
+    reg: impl Fn(Reg) -> u64,
+) -> Option<(&'static str, u32, u32)> {
+    // PolkaVM addresses are 32-bit: an indirect access adds the offset to
+    // the base register's low 32 bits, wrapping (`InterpretedInstance::
+    // load` / `store`), so a negative offset wraps rather than carrying
+    // into bit 32.
+    let direct = |op_name, imm: u32, size: u32| Some((op_name, imm, size));
     let indirect = |op_name, base: polkavm_common::program::RawReg, imm: u32, size: u32| {
-        let base_val = instance.reg(base.get());
-        Some((op_name, base_val.wrapping_add(imm as u64), size))
+        let base_val = reg(base.get()) as u32;
+        Some((op_name, base_val.wrapping_add(imm), size))
     };
 
     match instruction {
@@ -1824,6 +1987,10 @@ fn describe_memory_access(
         Instruction::store_u16(_, imm) => direct("store_u16", imm, 2),
         Instruction::store_u32(_, imm) => direct("store_u32", imm, 4),
         Instruction::store_u64(_, imm) => direct("store_u64", imm, 8),
+        Instruction::store_imm_u8(addr, _) => direct("store_imm_u8", addr, 1),
+        Instruction::store_imm_u16(addr, _) => direct("store_imm_u16", addr, 2),
+        Instruction::store_imm_u32(addr, _) => direct("store_imm_u32", addr, 4),
+        Instruction::store_imm_u64(addr, _) => direct("store_imm_u64", addr, 8),
         Instruction::load_indirect_u8(_, base, off) => indirect("load_indirect_u8", base, off, 1),
         Instruction::load_indirect_i8(_, base, off) => indirect("load_indirect_i8", base, off, 1),
         Instruction::load_indirect_u16(_, base, off) => indirect("load_indirect_u16", base, off, 2),
@@ -1841,6 +2008,18 @@ fn describe_memory_access(
         Instruction::store_indirect_u64(_, base, off) => {
             indirect("store_indirect_u64", base, off, 8)
         }
+        Instruction::store_imm_indirect_u8(base, off, _) => {
+            indirect("store_imm_indirect_u8", base, off, 1)
+        }
+        Instruction::store_imm_indirect_u16(base, off, _) => {
+            indirect("store_imm_indirect_u16", base, off, 2)
+        }
+        Instruction::store_imm_indirect_u32(base, off, _) => {
+            indirect("store_imm_indirect_u32", base, off, 4)
+        }
+        Instruction::store_imm_indirect_u64(base, off, _) => {
+            indirect("store_imm_indirect_u64", base, off, 8)
+        }
         _ => None,
     }
 }
@@ -1848,6 +2027,288 @@ fn describe_memory_access(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod shadow_call_stack {
+        use super::super::{FrameTransition, ShadowCallStack, unfused_call_returns};
+        use polkavm::Reg;
+        use polkavm_common::program::{Instruction, RawReg};
+        use std::collections::{HashMap, HashSet};
+
+        const HOST: u32 = 0xFFFF_0000;
+
+        /// A stack holding only the entry point's frame, with jump-table
+        /// entries 0 and 1 at program counters 10 and 20.
+        fn entered() -> ShadowCallStack {
+            ShadowCallStack {
+                frames: vec![Some(HOST)],
+                jump_table: vec![10, 20],
+                unfused_returns: HashSet::new(),
+            }
+        }
+
+        /// `entered()`, where address 2 is the return address of an
+        /// un-fused call.
+        fn entered_with_unfused_return_2() -> ShadowCallStack {
+            ShadowCallStack {
+                unfused_returns: HashSet::from([2]),
+                ..entered()
+            }
+        }
+
+        #[test]
+        fn an_unfused_calls_return_changes_no_frame() {
+            let mut stack = entered_with_unfused_return_2();
+            for _ in 0..1000 {
+                assert_eq!(
+                    stack.transition(&jump_indirect(Reg::RA), regs(&[(Reg::RA, 2)])),
+                    FrameTransition::None
+                );
+            }
+            assert_eq!(stack.frames, vec![Some(HOST)], "no frame opened");
+            assert_eq!(
+                stack.transition(&jump_indirect(Reg::RA), regs(&[(Reg::RA, 4)])),
+                call_at(20),
+                "a jump through RA to any other address is still dispatch"
+            );
+        }
+
+        #[test]
+        fn a_function_entered_after_an_unfused_link_returns_to_it() {
+            // The ELF loop enters a user function reached without a call
+            // instruction; after an un-fused link, RA is that call's return
+            // address, and the callee's ret closes exactly its frame.
+            let mut stack = entered_with_unfused_return_2();
+            stack.enter_without_call(2);
+            assert_eq!(stack.frames, vec![Some(HOST), Some(2)]);
+            assert_eq!(
+                stack.transition(&jump_indirect(Reg::RA), regs(&[(Reg::RA, 2)])),
+                FrameTransition::Return(1)
+            );
+            assert_eq!(stack.frames, vec![Some(HOST)]);
+        }
+
+        #[test]
+        fn an_unfused_link_an_open_frame_returns_to_is_a_tail_jump() {
+            let mut stack = entered_with_unfused_return_2();
+            assert_eq!(
+                stack.transition(
+                    &Instruction::load_imm_and_jump(RawReg::from(Reg::RA), 2, 7),
+                    regs(&[])
+                ),
+                call_at(7)
+            );
+            stack.enter_without_call(2);
+            assert_eq!(stack.frames, vec![Some(HOST), Some(2), None]);
+        }
+
+        #[test]
+        fn a_tail_jump_into_a_function_closes_with_the_frame_below() {
+            // RA still holds the caller's return address: a tail jump.
+            let mut stack = entered_with_unfused_return_2();
+            stack.enter_without_call(HOST);
+            assert_eq!(stack.frames, vec![Some(HOST), None]);
+            assert_eq!(
+                stack.transition(&jump_indirect(Reg::RA), regs(&[(Reg::RA, HOST)])),
+                FrameTransition::Return(2)
+            );
+        }
+
+        #[test]
+        fn an_open_frame_wins_over_an_unfused_return_address() {
+            let mut stack = entered_with_unfused_return_2();
+            assert_eq!(
+                stack.transition(
+                    &Instruction::load_imm_and_jump(RawReg::from(Reg::RA), 2, 7),
+                    regs(&[])
+                ),
+                call_at(7)
+            );
+            assert_eq!(
+                stack.transition(&jump_indirect(Reg::RA), regs(&[(Reg::RA, 2)])),
+                FrameTransition::Return(1)
+            );
+        }
+
+        #[test]
+        fn every_load_imm_into_ra_links_a_return_unless_ra_is_jumped_through_next() {
+            let ra = RawReg::from(Reg::RA);
+            let t0 = RawReg::from(Reg::T0);
+            let code: HashMap<u32, Instruction> = HashMap::from([
+                (0, Instruction::load_imm(ra, 2)),
+                (6, Instruction::jump(40)),
+                (11, Instruction::load_imm(ra, 4)),
+                (17, Instruction::jump_indirect(t0, 0)),
+                (19, Instruction::load_imm(ra, 6)),
+                (25, Instruction::jump_indirect(ra, 0)),
+                (27, Instruction::load_imm(t0, 8)),
+                (33, Instruction::jump(40)),
+                (38, Instruction::load_imm(ra, 10)),
+                (44, Instruction::load_imm(t0, 0)),
+                (50, Instruction::load_imm(ra, 12)),
+                (56, Instruction::fallthrough),
+            ]);
+            // 2: a jump; 4: a jump through another register; 10: an inlined
+            // callee's first instruction; 12: a callee laid out next. Not 6:
+            // a jump through RA to the loaded address is dispatch.
+            assert_eq!(unfused_call_returns(&code), HashSet::from([2, 4, 10, 12]));
+        }
+
+        fn regs(values: &[(Reg, u32)]) -> impl Fn(Reg) -> u64 + '_ {
+            move |reg| {
+                values
+                    .iter()
+                    .find(|(r, _)| *r == reg)
+                    .map(|(_, v)| u64::from(*v))
+                    .unwrap_or(0)
+            }
+        }
+
+        fn call_at(pc: u32) -> FrameTransition {
+            FrameTransition::Call {
+                name: format!("fn_at_pc_{pc}"),
+                pc: Some(pc),
+            }
+        }
+
+        fn jump_indirect(base: Reg) -> Instruction {
+            Instruction::jump_indirect(RawReg::from(base), 0)
+        }
+
+        #[test]
+        fn a_ret_to_the_linked_address_returns_from_the_callee_only() {
+            let mut stack = entered();
+            assert_eq!(
+                stack.transition(
+                    &Instruction::load_imm_and_jump(RawReg::from(Reg::RA), 2, 7),
+                    regs(&[])
+                ),
+                call_at(7)
+            );
+            assert_eq!(
+                stack.transition(&jump_indirect(Reg::RA), regs(&[(Reg::RA, 2)])),
+                FrameTransition::Return(1)
+            );
+            assert_eq!(
+                stack.transition(&jump_indirect(Reg::RA), regs(&[(Reg::RA, HOST)])),
+                FrameTransition::Return(1),
+                "main's ret returns from main"
+            );
+            assert_eq!(stack.close_all(), 0, "nothing is left open to close twice");
+        }
+
+        #[test]
+        fn a_jump_through_ra_to_an_address_no_frame_returns_to_is_a_call() {
+            let mut stack = entered();
+            assert_eq!(
+                stack.transition(&jump_indirect(Reg::RA), regs(&[(Reg::RA, 4)])),
+                call_at(20),
+                "computed dispatch to jump-table entry 1"
+            );
+            assert_eq!(
+                stack.transition(&jump_indirect(Reg::RA), regs(&[(Reg::RA, 0xFFFF_F000)])),
+                FrameTransition::Call {
+                    name: "fn_at_addr_0xfffff000".to_string(),
+                    pc: None
+                },
+                "dispatch to an address with no code"
+            );
+            assert_eq!(
+                stack.transition(&jump_indirect(Reg::RA), regs(&[(Reg::RA, HOST)])),
+                FrameTransition::Return(3),
+                "returning to the host closes both dispatch targets and main"
+            );
+            assert_eq!(stack.close_all(), 0);
+        }
+
+        #[test]
+        fn a_jump_through_another_register_to_no_return_address_is_no_frame_change() {
+            let mut stack = entered();
+            assert_eq!(
+                stack.transition(&jump_indirect(Reg::T0), regs(&[(Reg::T0, 4)])),
+                FrameTransition::None
+            );
+            assert_eq!(stack.close_all(), 1, "main is still open");
+        }
+
+        #[test]
+        fn a_jump_through_another_register_to_an_open_return_address_is_no_return() {
+            // Recursive code: the inner activation jumps (through a jump
+            // table) to the code its own call returns to.
+            let mut stack = entered();
+            stack.transition(
+                &Instruction::load_imm_and_jump(RawReg::from(Reg::RA), 2, 7),
+                regs(&[]),
+            );
+            assert_eq!(
+                stack.transition(&jump_indirect(Reg::T0), regs(&[(Reg::T0, 2)])),
+                FrameTransition::None,
+                "the callee keeps running"
+            );
+            assert_eq!(
+                stack.transition(&jump_indirect(Reg::RA), regs(&[(Reg::RA, 2)])),
+                FrameTransition::Return(1),
+                "its own ret returns from it, not from main"
+            );
+            assert_eq!(stack.close_all(), 1, "main is still open");
+        }
+
+        #[test]
+        fn linking_into_another_register_is_no_call() {
+            let mut stack = entered();
+            assert_eq!(
+                stack.transition(
+                    &Instruction::load_imm_and_jump(RawReg::from(Reg::A0), 5, 7),
+                    regs(&[]),
+                ),
+                FrameTransition::None
+            );
+            assert_eq!(
+                stack.transition(
+                    &Instruction::load_imm_and_jump_indirect(
+                        RawReg::from(Reg::A0),
+                        RawReg::from(Reg::T0),
+                        5,
+                        0,
+                    ),
+                    regs(&[(Reg::T0, 2)]),
+                ),
+                FrameTransition::None
+            );
+            assert_eq!(stack.close_all(), 1, "only main is open");
+        }
+
+        #[test]
+        fn load_imm_and_jump_indirect_calls_the_target_its_base_held_before_the_link() {
+            let mut stack = entered();
+            let call = Instruction::load_imm_and_jump_indirect(
+                RawReg::from(Reg::RA),
+                RawReg::from(Reg::RA),
+                4,
+                0,
+            );
+            assert_eq!(
+                stack.transition(&call, regs(&[(Reg::RA, 2)])),
+                call_at(10),
+                "the target is RA's value before the return address 4 replaces it"
+            );
+            assert_eq!(
+                stack.transition(&jump_indirect(Reg::RA), regs(&[(Reg::RA, 4)])),
+                FrameTransition::Return(1),
+                "the callee returns to the linked address"
+            );
+        }
+
+        #[test]
+        fn execution_ending_inside_a_callee_closes_the_callee_and_main_once_each() {
+            let mut stack = entered();
+            stack.transition(
+                &Instruction::load_imm_and_jump(RawReg::from(Reg::RA), 2, 7),
+                regs(&[]),
+            );
+            assert_eq!(stack.close_all(), 2);
+            assert_eq!(stack.close_all(), 0);
+        }
+    }
     use codetracer_trace_types::TraceLowLevelEvent;
 
     #[test]
