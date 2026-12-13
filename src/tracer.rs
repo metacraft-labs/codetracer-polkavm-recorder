@@ -87,15 +87,16 @@ fn read_guest_utf8(instance: &mut polkavm::RawInstance, ptr: u64, len: u64) -> O
 /// bytecode and ELF step loops (through `FrameTracker`).
 ///
 /// PolkaVM has no call or return opcode. A call links a return address
-/// into RA and jumps (`load_imm_and_jump`, `load_imm_and_jump_indirect`);
-/// a return is an indirect jump through RA to that address
-/// (`jump_indirect(RA, 0)`, spelt `ret`). Return addresses are jump-table
-/// addresses, the same values `jump_indirect` computes, so a jump through
-/// RA is a return exactly when its target is the return address of a
-/// frame that is still open. Any other jump through RA is computed
-/// dispatch: a call whose return address the recorder cannot know. An
-/// indirect jump through any other register changes no frame (see
-/// `transition`).
+/// into RA and jumps (`load_imm_and_jump`, `load_imm_and_jump_indirect`,
+/// or, when polkavm-linker left the call split, `load_imm(RA, ret)` and
+/// the jump that ends its block: see `unfused_call`); a return is an
+/// indirect jump through RA to that address (`jump_indirect(RA, 0)`,
+/// spelt `ret`). Return addresses are jump-table addresses, the same
+/// values `jump_indirect` computes, so a jump through RA is a return
+/// exactly when its target is the return address of a frame that is
+/// still open. Any other jump through RA is computed dispatch: a call
+/// whose return address the recorder cannot know. An indirect jump
+/// through any other register changes no frame (see `transition`).
 struct ShadowCallStack {
     /// Return address of each open frame, outermost first. `None` marks
     /// a frame entered by computed dispatch; it closes when control
@@ -105,8 +106,13 @@ struct ShadowCallStack {
     jump_table: Vec<u32>,
     /// Return addresses linked by un-fused calls (see
     /// `unfused_call_returns`). A jump through RA to one of them that no
-    /// open frame returns to is the return of such a call, not dispatch.
+    /// open frame returns to is the return of such a call that opened no
+    /// frame (see `unfused_call`), not dispatch.
     unfused_returns: HashSet<u32>,
+    /// The return address an un-fused call linked into RA, until the
+    /// last instruction of the link's basic block runs (see
+    /// `unfused_call`).
+    unfused_link: Option<u32>,
 }
 
 impl ShadowCallStack {
@@ -160,9 +166,9 @@ impl ShadowCallStack {
     ///     Linking into another register is a load and a jump, no call.
     ///   * `jump_indirect(RA, _)` to the return address of an open frame
     ///     returns from that frame and every frame above it; to the return
-    ///     address of an un-fused call (a `load_imm(RA, ret)` the linker did
-    ///     not fuse with its jump, which opened no frame) it changes no
-    ///     frame; to any other address it is computed dispatch: a call.
+    ///     address of an un-fused call that opened no frame (see
+    ///     `unfused_call`) it changes no frame; to any other address it is
+    ///     computed dispatch: a call.
     ///   * an indirect jump through any other register (a jump table, a
     ///     computed goto) changes no frame, even when it lands on an open
     ///     frame's return address: in recursive code that address is also
@@ -193,10 +199,12 @@ impl ShadowCallStack {
                     self.frames.truncate(self.frames.len() - closed);
                     FrameTransition::Return(closed)
                 } else if self.unfused_returns.contains(&target) {
-                    // The return of an un-fused call: the call opened no
-                    // frame, so its return closes none. Treating it as
-                    // dispatch would open a frame on every such call, one
-                    // nested in the other, for the rest of the run.
+                    // The return of an un-fused call that opened no frame
+                    // (its callee was inlined whole, or RA no longer held
+                    // the link at the jump: see `unfused_call`), so it
+                    // closes none. Treating it as dispatch would open a
+                    // frame on every such call, one nested in the other,
+                    // for the rest of the run.
                     FrameTransition::None
                 } else {
                     self.frames.push(None);
@@ -207,14 +215,90 @@ impl ShadowCallStack {
         }
     }
 
+    /// The frame change a step makes: the call of an un-fused call when
+    /// `instruction` is its jump (see `unfused_call`), else `transition`.
+    /// `landing` is the program counter control reached when the
+    /// instruction ran, if it reached code.
+    fn step(
+        &mut self,
+        instruction: &Instruction,
+        reg: impl Fn(Reg) -> u64,
+        landing: Option<u32>,
+    ) -> FrameTransition {
+        match self.unfused_call(instruction, &reg, landing) {
+            Some(call) => call,
+            None => self.transition(instruction, reg),
+        }
+    }
+
+    /// The call an un-fused call makes, when `instruction` is its jump.
+    ///
+    /// polkavm-linker leaves a call split when it cannot fuse it (see
+    /// `unfused_call_returns`): `load_imm(RA, ret)` links the return
+    /// address, and the last instruction of the link's basic block enters
+    /// the callee: a `jump`, a `fallthrough` into a callee laid out next,
+    /// or, when the linker inlined the callee's first block into the call
+    /// site, that block's own last instruction. That instruction is the
+    /// call. When it runs with RA still holding the link and control lands
+    /// on code, it opens a frame returning to `ret`, named after the code
+    /// it lands on as a fused call's callee is, and the callee's `ret` to
+    /// `ret` closes it like any other: one Call and one Return per call.
+    ///
+    /// The link opens no frame when its block ends by jumping through RA
+    /// (the callee inlined whole, whose `ret` now jumps from the caller's
+    /// block straight to `ret`; or computed dispatch), by a fused call (an
+    /// inlined callee's own call), or after RA changed. Its return then
+    /// changes no frame (see `transition`).
+    fn unfused_call(
+        &mut self,
+        instruction: &Instruction,
+        reg: &impl Fn(Reg) -> u64,
+        landing: Option<u32>,
+    ) -> Option<FrameTransition> {
+        // A call's return address is code the caller continues at: a
+        // jump-table entry. Loading the host's address (or any other) into
+        // RA before a jump links no call: it restores the entry point's own
+        // return address for a tail jump.
+        let links =
+            |value: u32| self.unfused_returns.contains(&value) && self.resolve(value).is_some();
+        match *instruction {
+            Instruction::load_imm(dst, value) if dst.get() == Reg::RA => {
+                self.unfused_link = Some(value).filter(|&v| links(v));
+                return None;
+            }
+            Instruction::load_imm64(dst, value) if dst.get() == Reg::RA => {
+                self.unfused_link = u32::try_from(value).ok().filter(|&v| links(v));
+                return None;
+            }
+            _ if !instruction.opcode().starts_new_basic_block() => return None,
+            _ => {}
+        }
+        let link = self.unfused_link.take()?;
+        let jumps_through_ra = match *instruction {
+            Instruction::jump_indirect(base, _) => base.get() == Reg::RA,
+            Instruction::load_imm_and_jump(dst, ..)
+            | Instruction::load_imm_and_jump_indirect(dst, ..) => dst.get() == Reg::RA,
+            _ => false,
+        };
+        let landing = landing?;
+        if jumps_through_ra || reg(Reg::RA) as u32 != link {
+            return None;
+        }
+        self.frames.push(Some(link));
+        Some(FrameTransition::Call {
+            name: format!("fn_at_pc_{landing}"),
+            pc: Some(landing),
+        })
+    }
+
     /// A frame entered without a call instruction, `ra` being RA on entry.
-    /// When `ra` is the return address of an un-fused call and no open
-    /// frame returns there, the frame is that call's callee and returns to
-    /// `ra`. Otherwise it is a tail jump into a function: it closes with
-    /// the frame below it. Recursion through un-fused calls that link the
-    /// same address at two levels is not told apart: the inner return then
-    /// closes the outer frame (bounded, and every Return still matches a
-    /// Call).
+    /// When `ra` is the return address of an un-fused call that opened no
+    /// frame (see `unfused_call`) and no open frame returns there, the
+    /// frame is that call's callee and returns to `ra`. Otherwise it is a
+    /// tail jump into a function: it closes with the frame below it.
+    /// Recursion through such calls that link the same address at two
+    /// levels is not told apart: the inner return then closes the outer
+    /// frame (bounded, and every Return still matches a Call).
     fn enter_without_call(&mut self, ra: u32) {
         let returns_to = (self.unfused_returns.contains(&ra)
             && self.frames_closed_by(ra).is_none())
@@ -237,18 +321,18 @@ impl ShadowCallStack {
 /// when the link is still the last instruction of its block and the
 /// return block follows in layout. Otherwise the call stays split: the
 /// link is followed by the jump, by a `fallthrough` into a callee laid out
-/// next, or by the first instructions of an inlined callee. The shadow
-/// call stack sees only fused calls, so the callee's `ret` to `ret`
-/// matches no open frame. These are the addresses every `load_imm` into
-/// RA links, except one directly followed by `jump_indirect(RA, _)`: that
-/// jumps to the loaded address itself, which is computed dispatch.
+/// next, or by the first instructions of an inlined callee. These are the
+/// addresses every `load_imm` into RA links, except one directly followed
+/// by `jump_indirect(RA, _)`: that jumps to the loaded address itself,
+/// which is computed dispatch.
 ///
-/// In the bytecode loop the callee of an un-fused call is not recorded as
-/// a call: its steps belong to the caller's frame. The ELF loop opens a
-/// frame for a user function it enters (see
+/// Both step loops record a split call as a call: the last instruction of
+/// the link's block opens the callee's frame, which the callee's `ret` to
+/// `ret` closes (see `ShadowCallStack::unfused_call`). The ELF loop also
+/// opens a frame for a user function it enters without a call (see
 /// `ShadowCallStack::enter_without_call`); `record()` links ELF files
-/// without optimisation, where the linker fuses every call, so that path
-/// is defensive.
+/// without optimisation, where the linker fuses every call, so the ELF
+/// loop meets split calls only defensively.
 fn unfused_call_returns(instruction_at_pc: &HashMap<u32, Instruction>) -> HashSet<u32> {
     let mut pcs: Vec<u32> = instruction_at_pc.keys().copied().collect();
     pcs.sort_unstable();
@@ -345,6 +429,7 @@ impl FrameTracker {
                 frames: vec![Some(entry_return_address)],
                 jump_table,
                 unfused_returns,
+                unfused_link: None,
             },
             pending: None,
         }
@@ -362,16 +447,25 @@ impl FrameTracker {
             .map(|instruction| PendingStep::capture(instruction, pc, step_count, instance));
     }
 
-    /// `interrupt` came after the held step: when its instruction ran, the
-    /// step and the frame change it made.
-    fn settle(&mut self, interrupt: &InterruptKind) -> Option<(PendingStep, FrameTransition)> {
+    /// `interrupt` came after the held step, with the program counter at
+    /// `next_pc`: when its instruction ran, the step and the frame change
+    /// it made.
+    fn settle(
+        &mut self,
+        interrupt: &InterruptKind,
+        next_pc: Option<polkavm_common::program::ProgramCounter>,
+    ) -> Option<(PendingStep, FrameTransition)> {
         let step = self.pending.take()?;
         if matches!(interrupt, InterruptKind::NotEnoughGas) {
             return None;
         }
+        // Control reached code only when the interrupt is the next step.
+        let landing = next_pc
+            .filter(|_| matches!(interrupt, InterruptKind::Step))
+            .map(|pc| pc.0);
         let transition = self
             .stack
-            .transition(&step.instruction, |reg| step.reg(reg));
+            .step(&step.instruction, |reg| step.reg(reg), landing);
         Some((step, transition))
     }
 
@@ -823,7 +917,8 @@ impl PolkaVmTracer {
             // those after it ran: a call or return changes only RA and the
             // PC, so the arguments, the return value and the stack are as
             // they were.
-            if let Some((step, transition)) = tracker.settle(&interrupt) {
+            if let Some((step, transition)) = tracker.settle(&interrupt, instance.program_counter())
+            {
                 let elf_loc = debug.source_at_pc(step.pc.0);
                 match transition {
                     FrameTransition::Call { pc: target, .. } => {
@@ -1244,7 +1339,8 @@ impl PolkaVmTracer {
                 .map_err(|e| eyre!("PolkaVM execution error: {e}"))?;
 
             // The effects of the step before, if its instruction ran.
-            if let Some((step, transition)) = frames.settle(&interrupt) {
+            if let Some((step, transition)) = frames.settle(&interrupt, instance.program_counter())
+            {
                 let trapped = matches!(interrupt, InterruptKind::Trap | InterruptKind::Segfault(_));
                 self.apply_step_effects(&step, transition, trapped, blob_path);
             }
@@ -1315,6 +1411,11 @@ impl PolkaVmTracer {
                     //     `load_imm_and_jump_indirect(RA, base, ret, off)`
                     //     link `ret` into RA and jump: a call returning
                     //     to `ret`.
+                    //   * a call polkavm-linker left un-fused links `ret`
+                    //     with `load_imm(RA, ret)`, and the last
+                    //     instruction of its block enters the callee: the
+                    //     same call, opened when that instruction runs
+                    //     (see `ShadowCallStack::unfused_call`).
                     //   * a `jump_indirect(RA, _)` whose target is the
                     //     return address of an open frame returns from
                     //     that frame (and from any frames above it).
@@ -2068,6 +2169,7 @@ mod tests {
                 frames: vec![Some(HOST)],
                 jump_table: vec![10, 20],
                 unfused_returns: HashSet::new(),
+                unfused_link: None,
             }
         }
 
@@ -2080,8 +2182,202 @@ mod tests {
             }
         }
 
+        /// The frame change of `instruction` run with RA = `ra` (the other
+        /// registers 0), control landing on `landing`.
+        fn step(
+            stack: &mut ShadowCallStack,
+            instruction: Instruction,
+            ra: u32,
+            landing: Option<u32>,
+        ) -> FrameTransition {
+            stack.step(&instruction, regs(&[(Reg::RA, ra)]), landing)
+        }
+
+        /// `load_imm(RA, ret)`: an un-fused call's link.
+        fn link(ret: u32) -> Instruction {
+            Instruction::load_imm(RawReg::from(Reg::RA), ret)
+        }
+
         #[test]
-        fn an_unfused_calls_return_changes_no_frame() {
+        fn each_unfused_call_is_one_call_its_ret_returns_from() {
+            let mut stack = entered_with_unfused_return_2();
+            for _ in 0..1000 {
+                assert_eq!(
+                    step(&mut stack, link(2), HOST, Some(5)),
+                    FrameTransition::None,
+                    "the link alone is no call"
+                );
+                assert_eq!(
+                    step(&mut stack, Instruction::jump(7), 2, Some(7)),
+                    call_at(7),
+                    "the jump that ends the link's block is the call"
+                );
+                assert_eq!(stack.frames, vec![Some(HOST), Some(2)]);
+                assert_eq!(
+                    step(&mut stack, jump_indirect(Reg::RA), 2, Some(30)),
+                    FrameTransition::Return(1),
+                    "the callee's ret returns from the callee"
+                );
+            }
+            assert_eq!(stack.close_all(), 1, "only main is open");
+        }
+
+        #[test]
+        fn an_unfused_call_enters_the_code_its_block_ends_on() {
+            // A callee laid out next, a branch, a jump through another
+            // register, a link into another register: each is the call
+            // when it ends the link's block, even after an inlined callee
+            // instruction, and enters where control lands.
+            let (t0, a0) = (RawReg::from(Reg::T0), RawReg::from(Reg::A0));
+            for end in [
+                Instruction::fallthrough,
+                Instruction::branch_eq_imm(t0, 0, 30),
+                Instruction::jump_indirect(t0, 0),
+                Instruction::load_imm_and_jump(a0, 4, 30),
+            ] {
+                let mut stack = entered_with_unfused_return_2();
+                step(&mut stack, link(2), HOST, None);
+                assert_eq!(
+                    step(&mut stack, Instruction::load_imm(a0, 7), 2, None),
+                    FrameTransition::None,
+                    "an inlined instruction is no call"
+                );
+                assert_eq!(step(&mut stack, end, 2, Some(30)), call_at(30), "{end}");
+                assert_eq!(stack.frames, vec![Some(HOST), Some(2)], "{end}");
+            }
+        }
+
+        #[test]
+        fn an_unfused_link_ending_in_a_jump_through_ra_opens_no_frame() {
+            // The callee inlined whole: its ret jumps from the caller's
+            // block straight to the link.
+            let mut stack = entered_with_unfused_return_2();
+            step(&mut stack, link(2), HOST, None);
+            step(
+                &mut stack,
+                Instruction::load_imm(RawReg::from(Reg::A1), 7),
+                2,
+                None,
+            );
+            assert_eq!(
+                step(&mut stack, jump_indirect(Reg::RA), 2, Some(10)),
+                FrameTransition::None
+            );
+            assert_eq!(stack.frames, vec![Some(HOST)]);
+        }
+
+        #[test]
+        fn computed_dispatch_is_still_a_call() {
+            // `load_imm(RA, 4)` is directly followed by a jump through RA,
+            // so 4 is no un-fused call's return address.
+            let mut stack = entered_with_unfused_return_2();
+            assert_eq!(step(&mut stack, link(4), HOST, None), FrameTransition::None);
+            assert_eq!(
+                step(&mut stack, jump_indirect(Reg::RA), 4, Some(20)),
+                call_at(20),
+                "dispatch to jump-table entry 1"
+            );
+            assert_eq!(stack.frames, vec![Some(HOST), None]);
+        }
+
+        #[test]
+        fn a_fused_call_ending_an_unfused_links_block_is_the_only_call() {
+            // An inlined callee's own call.
+            let mut stack = entered_with_unfused_return_2();
+            step(&mut stack, link(2), HOST, None);
+            assert_eq!(
+                step(
+                    &mut stack,
+                    Instruction::load_imm_and_jump(RawReg::from(Reg::RA), 4, 9),
+                    2,
+                    Some(9)
+                ),
+                call_at(9)
+            );
+            assert_eq!(stack.frames, vec![Some(HOST), Some(4)]);
+        }
+
+        #[test]
+        fn an_unfused_link_ra_no_longer_holds_at_the_jump_opens_no_frame() {
+            let mut stack = entered_with_unfused_return_2();
+            step(&mut stack, link(2), HOST, None);
+            assert_eq!(
+                step(&mut stack, Instruction::jump(7), HOST, Some(7)),
+                FrameTransition::None,
+                "RA was set back before the jump"
+            );
+            assert_eq!(stack.frames, vec![Some(HOST)]);
+        }
+
+        #[test]
+        fn loading_the_hosts_address_into_ra_before_a_jump_links_no_call() {
+            // `load_imm(RA, host); jump` restores the entry point's own
+            // return address for a tail jump: no jump-table entry, so no
+            // call's return address.
+            let mut stack = ShadowCallStack {
+                unfused_returns: HashSet::from([2, HOST]),
+                ..entered()
+            };
+            step(&mut stack, link(HOST), 2, None);
+            assert_eq!(
+                step(&mut stack, Instruction::jump(7), HOST, Some(7)),
+                FrameTransition::None
+            );
+            assert_eq!(
+                step(&mut stack, jump_indirect(Reg::RA), HOST, None),
+                FrameTransition::Return(1),
+                "main's ret returns from main"
+            );
+        }
+
+        #[test]
+        fn an_unfused_link_lasts_until_its_block_ends() {
+            let t0 = RawReg::from(Reg::T0);
+            let mut stack = entered_with_unfused_return_2();
+            step(&mut stack, link(2), HOST, None);
+            assert_eq!(
+                step(&mut stack, Instruction::jump_indirect(t0, 0), 2, None),
+                FrameTransition::None,
+                "control reached no code"
+            );
+            step(&mut stack, link(2), HOST, None);
+            assert_eq!(
+                step(&mut stack, Instruction::trap, 2, None),
+                FrameTransition::None
+            );
+            assert_eq!(
+                step(&mut stack, Instruction::jump(7), 2, Some(7)),
+                FrameTransition::None,
+                "a later block's jump is no call"
+            );
+            assert_eq!(stack.frames, vec![Some(HOST)]);
+        }
+
+        #[test]
+        fn load_imm64_links_a_return_address_that_fits_32_bits() {
+            let ra = RawReg::from(Reg::RA);
+            let mut stack = entered_with_unfused_return_2();
+            step(&mut stack, Instruction::load_imm64(ra, 2), HOST, None);
+            assert_eq!(
+                step(&mut stack, Instruction::jump(7), 2, Some(7)),
+                call_at(7)
+            );
+            step(
+                &mut stack,
+                Instruction::load_imm64(ra, (1 << 32) | 2),
+                HOST,
+                None,
+            );
+            assert_eq!(
+                step(&mut stack, Instruction::jump(7), 2, Some(7)),
+                FrameTransition::None,
+                "no return address is wider than 32 bits"
+            );
+            assert_eq!(stack.frames, vec![Some(HOST), Some(2)]);
+        }
+
+        #[test]
+        fn a_return_to_an_unfused_link_no_frame_returns_to_changes_no_frame() {
             let mut stack = entered_with_unfused_return_2();
             for _ in 0..1000 {
                 assert_eq!(
@@ -2378,7 +2674,9 @@ mod tests {
 
         /// The frame change of the held step, given the interrupt after it.
         fn settle(tracker: &mut FrameTracker, interrupt: InterruptKind) -> Option<FrameTransition> {
-            tracker.settle(&interrupt).map(|(_, transition)| transition)
+            tracker
+                .settle(&interrupt, None)
+                .map(|(_, transition)| transition)
         }
 
         fn call(return_address: u32, callee: u32) -> Instruction {
@@ -2439,6 +2737,46 @@ mod tests {
                 3,
                 "B, A and main: no frame for the call that did not run"
             );
+        }
+
+        #[test]
+        fn an_unfused_call_opens_its_frame_only_when_its_jump_lands_on_code() {
+            let ra = RawReg::from(Reg::RA);
+            let mut tracker = FrameTracker::new(HOST, vec![10], HashSet::from([2]));
+            hold(&mut tracker, Instruction::load_imm(ra, 2), HOST);
+            assert_eq!(
+                tracker
+                    .settle(&InterruptKind::Step, Some(ProgramCounter(5)))
+                    .map(|(_, transition)| transition),
+                Some(FrameTransition::None)
+            );
+            // A jump through T0 to no code traps at the jump.
+            hold(
+                &mut tracker,
+                Instruction::jump_indirect(RawReg::from(Reg::T0), 0),
+                2,
+            );
+            assert_eq!(
+                tracker
+                    .settle(&InterruptKind::Trap, Some(ProgramCounter(6)))
+                    .map(|(_, transition)| transition),
+                Some(FrameTransition::None),
+                "control reached no code: no Call"
+            );
+            hold(&mut tracker, Instruction::load_imm(ra, 2), HOST);
+            tracker.settle(&InterruptKind::Step, Some(ProgramCounter(5)));
+            hold(&mut tracker, Instruction::jump(7), 2);
+            assert_eq!(
+                tracker
+                    .settle(&InterruptKind::Step, Some(ProgramCounter(7)))
+                    .map(|(_, transition)| transition),
+                Some(FrameTransition::Call {
+                    name: "fn_at_pc_7".to_string(),
+                    pc: Some(7),
+                }),
+                "the jump landed on the callee"
+            );
+            assert_eq!(tracker.stack.frames, vec![Some(HOST), Some(2)]);
         }
     }
     use codetracer_trace_types::TraceLowLevelEvent;
