@@ -818,10 +818,11 @@ impl PolkaVmTracer {
                 .run()
                 .map_err(|e| eyre!("PolkaVM execution error: {e}"))?;
 
-            // The frame change of the step before, if its instruction ran.
-            // The registers and memory read here are those after it ran: a
-            // call or return changes only RA and the PC, so the arguments,
-            // the return value and the stack are as they were.
+            // The frame change and the error events of the step before, if
+            // its instruction ran. The registers and memory read here are
+            // those after it ran: a call or return changes only RA and the
+            // PC, so the arguments, the return value and the stack are as
+            // they were.
             if let Some((step, transition)) = tracker.settle(&interrupt) {
                 let elf_loc = debug.source_at_pc(step.pc.0);
                 match transition {
@@ -935,6 +936,8 @@ impl PolkaVmTracer {
                     }
                     FrameTransition::None => {}
                 }
+                let trapped = matches!(interrupt, InterruptKind::Trap | InterruptKind::Segfault(_));
+                self.emit_step_errors(&step, trapped);
             }
 
             match interrupt {
@@ -1165,12 +1168,13 @@ impl PolkaVmTracer {
                     }
                 }
                 InterruptKind::Trap => {
-                    let trap_pc = instance.program_counter();
-                    TraceWriter::register_special_event(
-                        &mut *self.writer,
-                        EventLogKind::Error,
-                        "polkavm_trap",
-                        &format!("step={step_count} pc={trap_pc:?}"),
+                    // The bytecode loop's event: `polkavm_segfault` for an
+                    // out-of-bounds access, `polkavm_trap` otherwise.
+                    self.emit_trap_event(
+                        step_count,
+                        instance.program_counter(),
+                        instruction_at_pc,
+                        instance,
                     );
                     while let Some(popped) = frames.pop() {
                         if popped.emitted_call {
@@ -1180,22 +1184,9 @@ impl PolkaVmTracer {
                     break;
                 }
                 InterruptKind::Segfault(segfault) => {
-                    // Reachable only with dynamic paging, which the recorder
-                    // leaves off, as pallet-revive does: under static paging an
-                    // out-of-bounds access is a `Trap` (the arm above). The
-                    // payload carries the page PolkaVM reports.
-                    TraceWriter::register_special_event(
-                        &mut *self.writer,
-                        EventLogKind::Error,
-                        "polkavm_segfault",
-                        &format!(
-                            "step={step_count} pc={:?} page_address={:#x} page_size={} write_protected={}",
-                            instance.program_counter(),
-                            segfault.page_address,
-                            segfault.page_size,
-                            segfault.is_write_protected,
-                        ),
-                    );
+                    // Reachable only with dynamic paging (see
+                    // `emit_segfault_event`).
+                    self.emit_segfault_event(step_count, instance.program_counter(), &segfault);
                     while let Some(popped) = frames.pop() {
                         if popped.emitted_call {
                             TraceWriter::register_return(&mut *self.writer, NONE_VALUE);
@@ -1364,49 +1355,16 @@ impl PolkaVmTracer {
                         instance.program_counter()
                     );
 
-                    // Disambiguate the trap taxonomy:
-                    //
-                    //   * If the trap PC points at a memory load/store
-                    //     instruction, the trap was an out-of-bounds
-                    //     access (PolkaVM collapses segfaults onto Trap
-                    //     when dynamic paging is not enabled — see
-                    //     `InterruptKind::Trap` docs).  Emit a dedicated
-                    //     `polkavm_segfault` Error special event with
-                    //     the offending effective address and access
-                    //     size (`address=`, `access_size=`; the
-                    //     dynamic-paging Segfault arm below reports
-                    //     PolkaVM's `page_address=`, `page_size=` and
-                    //     `write_protected=` instead). A Trap does not
-                    //     say whether the page was mapped read-only, so
-                    //     this event carries no `write_protected=`.
-                    //   * Otherwise, fall back to the generic
-                    //     `polkavm_trap` event (e.g. `trap` instruction
-                    //     deliberately executed, invalid opcode).
-                    //
-                    // The sbrk out-of-bounds coverage fixture pins this behaviour.
-                    let trap_pc = instance.program_counter();
-                    let memory_access_info = trap_pc
-                        .and_then(|pc| instruction_at_pc.get(&pc.0))
-                        .and_then(|instr| describe_memory_access(*instr, |reg| instance.reg(reg)));
-
-                    if let Some((op_name, effective_addr, access_size)) = memory_access_info {
-                        TraceWriter::register_special_event(
-                            &mut *self.writer,
-                            EventLogKind::Error,
-                            "polkavm_segfault",
-                            &format!(
-                                "step={step_count} pc={trap_pc:?} op={op_name} \
-                                 address={effective_addr:#x} access_size={access_size}"
-                            ),
-                        );
-                    } else {
-                        TraceWriter::register_special_event(
-                            &mut *self.writer,
-                            EventLogKind::Error,
-                            "polkavm_trap",
-                            &format!("step={step_count} pc={trap_pc:?}"),
-                        );
-                    }
+                    // An out-of-bounds access is reported as
+                    // `polkavm_segfault`, any other trap as `polkavm_trap`
+                    // (see `emit_trap_event`). The sbrk out-of-bounds
+                    // coverage fixtures pin this behaviour.
+                    self.emit_trap_event(
+                        step_count,
+                        instance.program_counter(),
+                        instruction_at_pc,
+                        instance,
+                    );
                     break;
                 }
                 InterruptKind::Ecalli(index) => {
@@ -1654,25 +1612,7 @@ impl PolkaVmTracer {
                     // the frontend surfaces it as a runtime failure rather
                     // than dropping it silently (mirrors Cairo 1.50
                     // CairoPanic and Fuel 1.53 Panic/Revert routing).
-                    //
-                    // Reachable only with dynamic paging, which the
-                    // recorder leaves off, as pallet-revive does: under
-                    // static paging an out-of-bounds access is a `Trap`,
-                    // reported above as `polkavm_segfault` too. The
-                    // payload carries the page PolkaVM reports.
-                    TraceWriter::register_special_event(
-                        &mut *self.writer,
-                        EventLogKind::Error,
-                        "polkavm_segfault",
-                        &format!(
-                            "step={step_count} pc={:?} page_address={:#x} \
-                             page_size={} write_protected={}",
-                            instance.program_counter(),
-                            segfault.page_address,
-                            segfault.page_size,
-                            segfault.is_write_protected,
-                        ),
-                    );
+                    self.emit_segfault_event(step_count, instance.program_counter(), &segfault);
                     break;
                 }
                 InterruptKind::NotEnoughGas => {
@@ -1700,10 +1640,10 @@ impl PolkaVmTracer {
     }
 
     /// Apply the trace effects of a step whose instruction ran: its
-    /// frame change (`transition`), and the divide-by-zero and
-    /// misaligned-access events. `trapped` says the instruction faulted
-    /// (the interrupt after it was a `Trap` or `Segfault`), so execution
-    /// did not continue past it.
+    /// frame change (`transition`), and its error events
+    /// (`emit_step_errors`). `trapped` says the instruction faulted (the
+    /// interrupt after it was a `Trap` or `Segfault`), so execution did
+    /// not continue past it.
     fn apply_step_effects(
         &mut self,
         step: &PendingStep,
@@ -1724,7 +1664,16 @@ impl PolkaVmTracer {
             }
             FrameTransition::None => {}
         }
+        self.emit_step_errors(step, trapped);
+    }
 
+    /// The error events of a step whose instruction ran, as
+    /// `FrameTracker::settle` hands it over, so an instruction that never
+    /// ran (`NotEnoughGas`) raises none: a division by zero and a
+    /// misaligned access. Both step loops raise them here. `trapped` says
+    /// the instruction faulted (the interrupt after it was a `Trap` or
+    /// `Segfault`), so execution did not continue past it.
+    fn emit_step_errors(&mut self, step: &PendingStep, trapped: bool) {
         // Divide-by-zero detection.
         //
         // PolkaVM follows RISC-V's M extension, which defines division by
@@ -1784,6 +1733,75 @@ impl PolkaVmTracer {
                 ),
             );
         }
+    }
+
+    /// The error event of a `Trap` at `trap_pc`, `step_count` steps in,
+    /// for both step loops.
+    ///
+    /// When the trapping instruction is a memory load or store, the trap
+    /// was an out-of-bounds access: PolkaVM reports one as a `Trap` when
+    /// dynamic paging is off, as the recorder runs (see
+    /// `trace_program_with_debug`). It gets a `polkavm_segfault` event
+    /// with the access's operation, effective address and size (`op=`,
+    /// `address=`, `access_size=`; the registers are the instruction's
+    /// inputs, as it did not complete). A Trap does not say whether the
+    /// page was write-protected, so the event makes no claim about it.
+    /// Any other trap (a `trap` instruction, an invalid opcode) gets a
+    /// `polkavm_trap` event.
+    fn emit_trap_event(
+        &mut self,
+        step_count: u64,
+        trap_pc: Option<polkavm_common::program::ProgramCounter>,
+        instruction_at_pc: &HashMap<u32, Instruction>,
+        instance: &polkavm::RawInstance,
+    ) {
+        let memory_access = trap_pc
+            .and_then(|pc| instruction_at_pc.get(&pc.0))
+            .and_then(|instr| describe_memory_access(*instr, |reg| instance.reg(reg)));
+        match memory_access {
+            Some((op_name, effective_addr, access_size)) => {
+                TraceWriter::register_special_event(
+                    &mut *self.writer,
+                    EventLogKind::Error,
+                    "polkavm_segfault",
+                    &format!(
+                        "step={step_count} pc={trap_pc:?} op={op_name} \
+                         address={effective_addr:#x} access_size={access_size}"
+                    ),
+                );
+            }
+            None => {
+                TraceWriter::register_special_event(
+                    &mut *self.writer,
+                    EventLogKind::Error,
+                    "polkavm_trap",
+                    &format!("step={step_count} pc={trap_pc:?}"),
+                );
+            }
+        }
+    }
+
+    /// The error event of an `InterruptKind::Segfault`, `step_count`
+    /// steps in, for both step loops: the page PolkaVM reports. Reachable
+    /// only with dynamic paging, which the recorder leaves off, as
+    /// pallet-revive does: under static paging an out-of-bounds access is
+    /// a `Trap` (`emit_trap_event`).
+    fn emit_segfault_event(
+        &mut self,
+        step_count: u64,
+        pc: Option<polkavm_common::program::ProgramCounter>,
+        segfault: &polkavm::Segfault,
+    ) {
+        TraceWriter::register_special_event(
+            &mut *self.writer,
+            EventLogKind::Error,
+            "polkavm_segfault",
+            &format!(
+                "step={step_count} pc={pc:?} page_address={:#x} page_size={} \
+                 write_protected={}",
+                segfault.page_address, segfault.page_size, segfault.is_write_protected,
+            ),
+        );
     }
 
     /// Emit the current register values as trace variables.
@@ -1963,10 +1981,11 @@ fn division_operands(instruction: Instruction) -> Option<(Reg, Reg, bool, bool)>
 }
 
 /// If `instruction` is a memory load/store, return the operation name,
-/// the effective target address and the access size.  Used by the Trap
-/// arm of `run_step_loop` to disambiguate an out-of-bounds memory
-/// access (which PolkaVM collapses onto Trap when dynamic paging is
-/// off) from a deliberate `trap` instruction or invalid opcode.
+/// the effective target address and the access size.  Used by
+/// `emit_trap_event` to disambiguate an out-of-bounds memory access
+/// (which PolkaVM collapses onto Trap when dynamic paging is off) from a
+/// deliberate `trap` instruction or invalid opcode, and by
+/// `emit_step_errors` to find a misaligned access.
 fn describe_memory_access(
     instruction: Instruction,
     reg: impl Fn(Reg) -> u64,

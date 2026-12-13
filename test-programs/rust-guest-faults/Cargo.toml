@@ -1,0 +1,28 @@
+# `faults_test.rs` built for PolkaVM like `../rust-guest` builds flow_test.rs
+# (same target spec, `../rust-guest/riscv32emac-unknown-none-polkavm.json`):
+# a guest that divides by zero, loads a word at an odd address and then
+# loads from an address nothing is mapped at.
+#
+#   RUSTC_BOOTSTRAP=1 cargo build --release -Zbuild-std=core,alloc \
+#     --target ../rust-guest/riscv32emac-unknown-none-polkavm.json
+[package]
+name = "faults_test"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "../rust/faults_test.rs"
+
+[dependencies]
+polkavm-derive = "0.32"
+
+[profile.release]
+opt-level = 0
+debug = 2
+panic = "abort"
+strip = false
+
+# Not part of the recorder's package.
+[workspace]

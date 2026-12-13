@@ -21,7 +21,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use codetracer_trace_types::TraceLowLevelEvent;
+use codetracer_trace_types::{EventLogKind, TraceLowLevelEvent};
 
 fn guest_dir() -> PathBuf {
     guest_crate("rust-guest")
@@ -256,4 +256,137 @@ fn a_rust_guest_calling_through_a_function_pointer_records_each_call() {
         "each call through the pointer is nested in the one before; calls: {calls:?}"
     );
     assert_eq!(returns, calls.len(), "every call returns; calls: {calls:?}");
+}
+
+/// The line of `source` (1-based) that contains `needle`, which must occur
+/// on exactly one line.
+fn line_of(source: &Path, needle: &str) -> i64 {
+    let text = std::fs::read_to_string(source).expect("read the guest source");
+    let lines: Vec<usize> = text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains(needle))
+        .map(|(i, _)| i + 1)
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "{needle:?} on one line of {}",
+        source.display()
+    );
+    lines[0] as i64
+}
+
+/// The value of `key=` in an event payload of space-separated `key=value`
+/// fields.
+fn field<'a>(content: &'a str, key: &str) -> &'a str {
+    content
+        .split(' ')
+        .find_map(|f| f.strip_prefix(key)?.strip_prefix('='))
+        .unwrap_or_else(|| panic!("no {key}= in {content:?}"))
+}
+
+// `faults_test.rs`: main divides 7 by zero (`divu`, which RISC-V defines:
+// the quotient is all ones), loads a word one byte into a static (PolkaVM
+// does not enforce alignment) and then loads from 0x10, where nothing is
+// mapped, so the load traps and execution ends. The ELF loop raises the
+// error events the bytecode loop raises for each, at the step of the
+// instruction: the division by zero, the misaligned load and the fault.
+#[test]
+fn a_rust_guest_that_faults_raises_each_error_event_at_its_step() {
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let elf = build_guest_crate(
+        "rust-guest-faults",
+        "faults_test",
+        &scratch.path().join("target"),
+    );
+    let events = record_elf(&elf, &scratch.path().join("trace"));
+
+    // Each Error event, with the (path, line) of the step it was raised
+    // at: the last step before it.
+    #[derive(Debug)]
+    struct Raised {
+        tag: String,
+        content: String,
+        at: Option<(PathBuf, i64)>,
+    }
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut last_step: Option<(PathBuf, i64)> = None;
+    let mut errors: Vec<Raised> = Vec::new();
+    for event in events {
+        match event {
+            TraceLowLevelEvent::Path(p) => paths.push(p),
+            TraceLowLevelEvent::Step(s) => {
+                last_step = Some((
+                    paths[s.path_id.0].canonicalize().unwrap_or_default(),
+                    s.line.0,
+                ))
+            }
+            TraceLowLevelEvent::Event(e) if e.kind == EventLogKind::Error => errors.push(Raised {
+                tag: e.metadata,
+                content: e.content,
+                at: last_step.clone(),
+            }),
+            _ => {}
+        }
+    }
+
+    let source = guest_crate("rust")
+        .join("faults_test.rs")
+        .canonicalize()
+        .unwrap();
+    let divide_line = line_of(&source, "divu {0}");
+    let load_line = line_of(&source, "lw {0}");
+    let tags: Vec<&str> = errors.iter().map(|e| e.tag.as_str()).collect();
+    assert_eq!(
+        tags,
+        vec![
+            "polkavm_divide_by_zero",
+            "polkavm_misaligned_access",
+            "polkavm_segfault"
+        ],
+        "one error per faulty instruction, in order; errors: {errors:?}"
+    );
+
+    let (division, at) = (&errors[0].content, &errors[0].at);
+    assert!(
+        division.starts_with("step=")
+            && division.contains(" divisor_reg=")
+            && division.ends_with(" trapped=false result=0xffffffff"),
+        "the division continued with an all-ones quotient; got {division:?}"
+    );
+    assert_eq!(
+        at,
+        &Some((source.clone(), divide_line)),
+        "raised at the division's step"
+    );
+
+    let (misaligned, at) = (&errors[1].content, &errors[1].at);
+    let address = u32::from_str_radix(field(misaligned, "addr").trim_start_matches("0x"), 16)
+        .expect("a hex address");
+    assert!(
+        misaligned.starts_with("step=")
+            && field(misaligned, "op") == "load_indirect_i32"
+            && address % 4 == 1
+            && misaligned.ends_with(" size=4 trapped=false"),
+        "a 4-byte load one byte into a word, which continued; got {misaligned:?}"
+    );
+    assert_eq!(
+        at,
+        &Some((source.clone(), load_line)),
+        "raised at the load's step"
+    );
+
+    let (fault, at) = (&errors[2].content, &errors[2].at);
+    assert!(
+        fault.starts_with("step=")
+            && field(fault, "pc").starts_with("Some(")
+            && fault.ends_with(" op=load_indirect_i32 address=0x10 access_size=4"),
+        "the fault names the load and its address; got {fault:?}"
+    );
+    assert_eq!(
+        at,
+        &Some((source.clone(), load_line)),
+        "raised at the faulting load's step"
+    );
 }
