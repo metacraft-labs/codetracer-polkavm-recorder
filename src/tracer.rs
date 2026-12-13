@@ -2314,6 +2314,113 @@ mod tests {
             assert_eq!(stack.close_all(), 0);
         }
     }
+
+    /// `FrameTracker::settle` and `close_all` when the run ends on
+    /// `NotEnoughGas`: PolkaVM reports a block's first instruction before
+    /// charging its gas, so the held instruction never ran.
+    mod frame_tracker {
+        use super::super::{FrameTracker, FrameTransition, PendingStep};
+        use polkavm::{InterruptKind, Reg};
+        use polkavm_common::program::{Instruction, ProgramCounter, RawReg};
+        use std::collections::HashSet;
+
+        const HOST: u32 = 0xFFFF_0000;
+
+        /// main has called A (returning to 2) and A has called B
+        /// (returning to 4), each call settled by the interrupt after it.
+        fn in_b() -> FrameTracker {
+            let mut tracker = FrameTracker::new(HOST, vec![10, 20, 30], HashSet::new());
+            for (return_address, callee) in [(2, 7), (4, 9)] {
+                hold(&mut tracker, call(return_address, callee), 0);
+                assert_eq!(
+                    settle(&mut tracker, InterruptKind::Step),
+                    Some(FrameTransition::Call {
+                        name: format!("fn_at_pc_{callee}"),
+                        pc: Some(callee),
+                    })
+                );
+            }
+            assert_eq!(tracker.stack.frames, vec![Some(HOST), Some(2), Some(4)]);
+            tracker
+        }
+
+        /// Report a step for `instruction`, run with RA = `ra`.
+        fn hold(tracker: &mut FrameTracker, instruction: Instruction, ra: u32) {
+            let mut regs = [0; Reg::ALL.len()];
+            regs[Reg::RA as usize] = u64::from(ra);
+            tracker.pending = Some(PendingStep {
+                instruction,
+                pc: ProgramCounter(0),
+                step_count: 1,
+                regs,
+            });
+        }
+
+        /// The frame change of the held step, given the interrupt after it.
+        fn settle(tracker: &mut FrameTracker, interrupt: InterruptKind) -> Option<FrameTransition> {
+            tracker.settle(&interrupt).map(|(_, transition)| transition)
+        }
+
+        fn call(return_address: u32, callee: u32) -> Instruction {
+            Instruction::load_imm_and_jump(RawReg::from(Reg::RA), return_address, callee)
+        }
+
+        fn ret() -> Instruction {
+            Instruction::jump_indirect(RawReg::from(Reg::RA), 0)
+        }
+
+        #[test]
+        fn a_ret_that_ran_returns_from_the_frames_it_closes() {
+            // The control for the test below: B jumps to A's return
+            // address, returning from B and A.
+            let mut tracker = in_b();
+            hold(&mut tracker, ret(), 2);
+            assert_eq!(
+                settle(&mut tracker, InterruptKind::Step),
+                Some(FrameTransition::Return(2))
+            );
+            assert_eq!(tracker.close_all(), 1, "main is left to close");
+        }
+
+        #[test]
+        fn out_of_gas_at_a_held_ret_returns_from_nothing_and_close_all_closes_every_frame() {
+            let mut tracker = in_b();
+            hold(&mut tracker, ret(), 2);
+            assert_eq!(
+                settle(&mut tracker, InterruptKind::NotEnoughGas),
+                None,
+                "the ret never ran: no Return"
+            );
+            assert!(tracker.pending.is_none(), "the held step is settled");
+            assert_eq!(
+                tracker.stack.frames,
+                vec![Some(HOST), Some(2), Some(4)],
+                "B, A and main are still open"
+            );
+            assert_eq!(
+                tracker.close_all(),
+                3,
+                "one Return for each open frame: B, A and main"
+            );
+            assert_eq!(tracker.close_all(), 0, "none is closed twice");
+        }
+
+        #[test]
+        fn out_of_gas_at_a_held_call_opens_no_frame() {
+            let mut tracker = in_b();
+            hold(&mut tracker, call(6, 11), 4);
+            assert_eq!(
+                settle(&mut tracker, InterruptKind::NotEnoughGas),
+                None,
+                "the call never ran: no Call"
+            );
+            assert_eq!(
+                tracker.close_all(),
+                3,
+                "B, A and main: no frame for the call that did not run"
+            );
+        }
+    }
     use codetracer_trace_types::TraceLowLevelEvent;
 
     #[test]

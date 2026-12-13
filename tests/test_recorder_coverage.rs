@@ -281,6 +281,21 @@ unsafe extern "C" {
     fn trace_writer_clear_last_error();
 }
 
+/// Forget what the writer reported on this thread so far: its
+/// `last_error` is per thread and sticky.
+fn reset_writer_report() {
+    unsafe { trace_writer_clear_last_error() };
+}
+
+/// What the writer reported on this thread since `reset_writer_report`.
+/// `test_balanced_check_flags_one_return_too_many` is this check's control.
+fn writer_report() -> WriterReport {
+    WriterReport {
+        unmatched_return: codetracer_trace_writer_nim::last_error()
+            .contains("call stack underflow"),
+    }
+}
+
 /// Record an already-built blob, decode it with `ct-print --full
 /// --strip-paths`, and report whether the writer refused a Return with
 /// no open frame (see `WriterReport`).
@@ -297,15 +312,11 @@ fn record_blob_and_dump_full(
 
     let out_dir = tmp.path().join("traces");
     std::fs::create_dir_all(&out_dir).unwrap();
-    // The writer's `last_error` is per thread and sticky: clear it, so
-    // what it holds after recording is this recording's.
-    unsafe { trace_writer_clear_last_error() };
+    // What the writer reports after recording is this recording's.
+    reset_writer_report();
     codetracer_polkavm_recorder::recorder::record(&blob_path, &out_dir)
         .expect("recorder::record should succeed");
-    let report = WriterReport {
-        unmatched_return: codetracer_trace_writer_nim::last_error()
-            .contains("call stack underflow"),
-    };
+    let report = writer_report();
 
     let ct_files: Vec<_> = std::fs::read_dir(&out_dir)
         .expect("read out_dir")
@@ -6610,4 +6621,624 @@ fn test_unfused_calls_with_an_inlined_first_instruction_open_no_frames() {
         "test_unfused_calls_with_an_inlined_first_instruction_open_no_frames",
         true,
     );
+}
+
+// ===========================================================================
+// The BALANCED check's control
+// ===========================================================================
+
+/// One writer call of `writer_report_for`'s script.
+#[derive(Debug, Clone, Copy)]
+enum WriterOp {
+    /// `register_call` into the named function.
+    Call(&'static str),
+    /// A step at this line, with the values the recorder gives every step:
+    /// an `Int` register and the `args` Sequence.
+    Step(i64),
+    /// `register_return`.
+    Return,
+}
+
+/// Write a CTFS trace through the writer the recorder uses, set up as
+/// `PolkaVmTracer::trace_program_with_debug` sets it up (format, column
+/// aware steps, a path with its line table, `start`, which opens
+/// `<toplevel>`), then `ops`, then finish, `meta.dat` and close, as the
+/// recorder does; and return what the writer reported (`writer_report`).
+fn writer_report_for(ops: &[WriterOp]) -> WriterReport {
+    use codetracer_trace_types::{Line, NONE_VALUE, TypeKind, ValueRecord};
+    use codetracer_trace_writer_nim::{TraceEventsFileFormat, create_trace_writer};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let program = tmp.path().join("writer_control.polkavm");
+    reset_writer_report();
+    let mut writer =
+        create_trace_writer(&program.to_string_lossy(), &[], TraceEventsFileFormat::Ctfs);
+    writer
+        .begin_writing_trace_events(&tmp.path().join("trace.bin"))
+        .expect("begin writing");
+    writer.enable_column_aware_steps();
+    writer
+        .register_path_with_line_lengths(&program, &[1024; 64])
+        .expect("register the path");
+    writer.start(&program, Line(1));
+    let int = writer.ensure_type_id(TypeKind::Int, "u64");
+    let args = writer.ensure_type_id(TypeKind::Seq, "args");
+    for op in ops {
+        match *op {
+            WriterOp::Call(name) => {
+                let id = writer.ensure_function_id(name, &program, Line(0));
+                writer.register_call(id, vec![]);
+            }
+            WriterOp::Step(line) => {
+                writer.register_step_with_column(&program, Line(line), None);
+                let value = ValueRecord::Int {
+                    i: line,
+                    type_id: int,
+                };
+                writer.register_variable_with_full_value("A0", value.clone());
+                writer.register_variable_with_full_value(
+                    "args",
+                    ValueRecord::Sequence {
+                        elements: vec![value; 6],
+                        is_slice: false,
+                        type_id: args,
+                    },
+                );
+            }
+            WriterOp::Return => writer.register_return(NONE_VALUE),
+        }
+    }
+    writer
+        .finish_writing_trace_events()
+        .expect("finish writing");
+    writer
+        .write_meta_dat("codetracer-polkavm-recorder")
+        .expect("write meta.dat");
+    // The refusal of a Return is a notice, not a failure: the trace is
+    // written either way, so only `last_error` can tell.
+    writer.close().expect("close the writer");
+    writer_report()
+}
+
+// `BALANCED` reads the writer's refusal of a Return with no open frame. It
+// shows a recorder that returns too often only if the refusal reaches it:
+// here the writer is driven directly, through the calls the recorder makes,
+// once with every Return matched, once with one Return too many at the end
+// and once with one too many mid-trace, followed by more frames and steps.
+#[test]
+fn test_balanced_check_flags_one_return_too_many() {
+    use WriterOp::*;
+    // main calls a callee; then main and <toplevel> return, as the recorder
+    // returns from them at the end.
+    let balanced = [
+        Call("main"),
+        Step(2),
+        Call("callee"),
+        Step(3),
+        Return,
+        Step(4),
+        Return,
+        Return,
+    ];
+    assert_eq!(
+        writer_report_for(&balanced),
+        BALANCED,
+        "every Return matches a Call"
+    );
+    assert_eq!(
+        codetracer_trace_writer_nim::last_error(),
+        "",
+        "a balanced trace leaves the writer nothing to report"
+    );
+
+    let mut one_too_many = balanced.to_vec();
+    one_too_many.push(Return);
+    assert_eq!(
+        writer_report_for(&one_too_many),
+        WriterReport {
+            unmatched_return: true
+        },
+        "a Return after <toplevel> closed is refused"
+    );
+
+    // The refusal stays reported through the steps, values, Calls and
+    // Returns written after it.
+    let mid_trace = [
+        Call("main"),
+        Step(2),
+        Return,
+        Return,
+        Return,
+        Call("later"),
+        Step(3),
+        Step(4),
+        Return,
+    ];
+    assert_eq!(
+        writer_report_for(&mid_trace),
+        WriterReport {
+            unmatched_return: true
+        },
+        "a refused Return mid-trace is still reported at the end"
+    );
+}
+
+// ===========================================================================
+// Frames: a multi-frame return, recursion, and the RA-only return rule
+// ===========================================================================
+
+/// The `(function, depth)` of every step outside `<toplevel>`, in order.
+fn step_frames(doc: &serde_json::Value) -> Vec<(String, i64)> {
+    doc["events"]
+        .as_array()
+        .expect("events array")
+        .iter()
+        .filter(|e| e["kind"] == "step" && e["function"] != "<toplevel>")
+        .map(|e| {
+            (
+                e["function"].as_str().expect("step function").to_string(),
+                e["depth"].as_i64().expect("step depth"),
+            )
+        })
+        .collect()
+}
+
+/// The trace a fixture must record, written from the fixture's own control
+/// flow: which instructions run, in which function, and where each call and
+/// return happens. Produces the exact `event_stream` and `step_frames`.
+struct ExpectedTrace {
+    /// The trace line of each instruction (its code offset + 1).
+    line: Vec<i64>,
+    /// The functions open, outermost first.
+    open: Vec<String>,
+    events: Vec<String>,
+    frames: Vec<(String, i64)>,
+}
+
+impl ExpectedTrace {
+    /// A recording of `blob`, which has `instructions` instructions, entered
+    /// at `main`.
+    fn new(blob: &[u8], instructions: usize) -> Self {
+        let line = instruction_offsets(blob, instructions)
+            .iter()
+            .map(|o| o + 1)
+            .collect();
+        Self {
+            line,
+            open: vec!["<toplevel>".to_string(), "main".to_string()],
+            events: vec![
+                "call_entry <toplevel>".to_string(),
+                "step <toplevel>:1".to_string(),
+                "call_entry main".to_string(),
+            ],
+            frames: Vec::new(),
+        }
+    }
+
+    /// Steps at `instructions`, in the innermost open function.
+    fn run(&mut self, instructions: impl IntoIterator<Item = usize>) -> &mut Self {
+        let function = self.open.last().expect("a function is open").clone();
+        let depth = self.open.len() as i64 - 1;
+        for i in instructions {
+            self.events
+                .push(format!("step {function}:{}", self.line[i]));
+            self.frames.push((function.clone(), depth));
+        }
+        self
+    }
+
+    /// A call into `function`.
+    fn call(&mut self, function: &str) -> &mut Self {
+        self.events.push(format!("call_entry {function}"));
+        self.open.push(function.to_string());
+        self
+    }
+
+    /// A return from the `frames` innermost functions.
+    fn ret(&mut self, frames: usize) -> &mut Self {
+        for _ in 0..frames {
+            let function = self.open.pop().expect("a function to return from");
+            self.events.push(format!("call_exit {function}"));
+        }
+        self
+    }
+
+    /// main returns to the host; the recording ends.
+    fn end(mut self) -> (Vec<String>, Vec<(String, i64)>) {
+        let open = self.open.len();
+        assert_eq!(open, 2, "only main and <toplevel> are open at the end");
+        self.ret(open);
+        (self.events, self.frames)
+    }
+}
+
+/// Record a fixture with a jump table and assert its exact event stream and
+/// the function and depth of every step, built by `expect`, which gets the
+/// `ExpectedTrace` and the code offset of each instruction. Returns the
+/// trace and those offsets.
+fn assert_frames(
+    test_name: &str,
+    blob_basename: &str,
+    (code, jump_table): (Vec<Instruction>, Vec<u32>),
+    expect: impl FnOnce(&mut ExpectedTrace, &[i64]),
+) -> (serde_json::Value, Vec<i64>) {
+    let blob = build_blob_with_jump_table(&code, &jump_table, InstructionSetKind::Latest32);
+    let offsets = instruction_offsets(&blob, code.len());
+    let mut expected = ExpectedTrace::new(&blob, code.len());
+    expect(&mut expected, &offsets);
+    let (want_events, want_frames) = expected.end();
+
+    let (doc, source_path, writer) = record_blob_and_dump_full(test_name, blob_basename, &blob);
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+    assert_eq!(event_stream(&doc), want_events, "the event stream");
+    assert_eq!(
+        step_frames(&doc),
+        want_frames,
+        "the function and depth of every step"
+    );
+    let calls = want_events
+        .iter()
+        .filter(|e| e.starts_with("call_entry"))
+        .count();
+    assert_eq!(
+        doc["counts"]["calls"].as_u64(),
+        Some(calls as u64),
+        "counts={}",
+        doc["counts"]
+    );
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
+    assert!(io_events(&doc).is_empty(), "no errors");
+    (doc, offsets)
+}
+
+/// The trace name of the function starting at instruction `index`.
+fn fn_at(offsets: &[i64], index: usize) -> String {
+    format!("fn_at_pc_{}", offsets[index])
+}
+
+// multi_frame_return_test: main calls A, A calls B, and B jumps through RA
+// straight to the address A returns to, returning from B and A at once;
+// main then runs on.
+//
+//   BB0  load_imm_and_jump(RA, jt[0], BB1)                      main calls A
+//   BB1  move_reg(S0, RA); load_imm_and_jump(RA, jt[1], BB2)    A calls B
+//   BB2  move_reg(RA, S0); ret                                  to jt[0]
+//   BB3  (jt[1]) trap                                           never reached
+//   BB4  (jt[0]) load_imm(A0, 0x77); load_imm(RA, host); ret    main again
+fn multi_frame_return_program() -> (Vec<Instruction>, Vec<u32>) {
+    let code = vec![
+        // BB0: main
+        asm::load_imm_and_jump(RA, jump_table_address(0), 1),
+        // BB1: A
+        asm::move_reg(S0, RA),
+        asm::load_imm_and_jump(RA, jump_table_address(1), 2),
+        // BB2: B
+        asm::move_reg(RA, S0),
+        asm::ret(),
+        // BB3: jt[1], where B would return to A
+        asm::trap(),
+        // BB4: jt[0], where A returns to main
+        asm::load_imm(A0, 0x77),
+        asm::load_imm(RA, RETURN_TO_HOST),
+        asm::ret(),
+    ];
+    (code, vec![4, 3])
+}
+
+#[test]
+fn test_one_jump_through_ra_returns_from_two_frames() {
+    let (doc, _) = assert_frames(
+        "test_one_jump_through_ra_returns_from_two_frames",
+        "multi_frame_return_test",
+        multi_frame_return_program(),
+        |t, offsets| {
+            let (a, b) = (fn_at(offsets, 1), fn_at(offsets, 3));
+            t.run([0]).call(&a).run([1, 2]).call(&b).run([3, 4]);
+            // B's ret returns from B and A: the next step is main's.
+            t.ret(2).run([6, 7, 8]);
+        },
+    );
+    let steps = step_snapshots(&doc);
+    assert_eq!(
+        steps[4].regs["RA"],
+        i64::from(jump_table_address(0)),
+        "B's ret jumps to A's return address"
+    );
+    assert_eq!(steps[6].regs["arg0"], 0x77, "main ran on after the return");
+}
+
+// recursive_test: F(n) calls itself down to F(0), each recursive call
+// linking the same return address jt[1]. Every activation saves RA in its
+// own stack frame and reloads it to return. F counts the returns it gets in
+// A1.
+//
+//   BB0  load_imm(A0, n); load_imm_and_jump(RA, jt[0], BB1)        main calls F(n)
+//   BB1  add_imm_32(SP, SP, -16); store_indirect_u32(RA, SP, 0);
+//        branch_eq_imm(A0, 0, base)                                F; n = 0?
+//   BB2  add_imm_32(A0, A0, -1); load_imm_and_jump(RA, jt[1], BB1) F(n - 1)
+//   BB3  (jt[1]) add_imm_32(A1, A1, 1); jump(BB4)                  back from F(n - 1)
+//   BB4  load_indirect_i32(RA, SP, 0); add_imm_32(SP, SP, 16); ret epilogue
+//   BB5  (jt[0]) load_imm(A2, 0x55); load_imm(RA, host); ret       main again
+//   BB6  load_imm(T0, jt[1]); jump_indirect(T0, 0)                 to jt[1] via T0
+//
+// The base case branches to `base`: BB4, or with `via_t0` BB6, which jumps
+// through T0 to jt[1] while F(0) runs. jt[1] is the return address of
+// every open recursive frame, but only a jump through RA returns: F(0)
+// runs BB3 and BB4 in its own frame and returns from its own `ret`.
+fn recursive_program(n: u32, via_t0: bool) -> (Vec<Instruction>, Vec<u32>) {
+    let base = if via_t0 { 6 } else { 4 };
+    let code = vec![
+        // BB0: main
+        asm::load_imm(A0, n),
+        asm::load_imm_and_jump(RA, jump_table_address(0), 1),
+        // BB1: F
+        asm::add_imm_32(SP, SP, (-16i32) as u32),
+        asm::store_indirect_u32(RA, SP, 0),
+        asm::branch_eq_imm(A0, 0, base),
+        // BB2
+        asm::add_imm_32(A0, A0, (-1i32) as u32),
+        asm::load_imm_and_jump(RA, jump_table_address(1), 1),
+        // BB3: jt[1]
+        asm::add_imm_32(A1, A1, 1),
+        asm::jump(4),
+        // BB4
+        asm::load_indirect_i32(RA, SP, 0),
+        asm::add_imm_32(SP, SP, 16),
+        asm::ret(),
+        // BB5: jt[0]
+        asm::load_imm(A2, 0x55),
+        asm::load_imm(RA, RETURN_TO_HOST),
+        asm::ret(),
+        // BB6
+        asm::load_imm(T0, jump_table_address(1)),
+        asm::jump_indirect(T0, 0),
+    ];
+    (code, vec![5, 3])
+}
+
+fn assert_recursion(test_name: &str, via_t0: bool) {
+    let n = 3;
+    let (doc, offsets) = assert_frames(
+        test_name,
+        "recursive_test",
+        recursive_program(n, via_t0),
+        |t, offsets| {
+            let f = fn_at(offsets, 2);
+            t.run([0, 1]);
+            // F(3), F(2) and F(1) each call the next, one frame deeper.
+            for _ in 0..n {
+                t.call(&f).run([2, 3, 4, 5, 6]);
+            }
+            // F(0) returns to F(1) by its own ret, having run the code at
+            // jt[1] when it got there through T0.
+            t.call(&f).run([2, 3, 4]);
+            if via_t0 {
+                t.run([15, 16, 7, 8]);
+            }
+            t.run([9, 10, 11]).ret(1);
+            // F(1), F(2) and F(3) each resume at jt[1] and return.
+            for _ in 0..n {
+                t.run([7, 8, 9, 10, 11]).ret(1);
+            }
+            t.run([12, 13, 14]);
+        },
+    );
+    let steps = step_snapshots(&doc);
+    let ret_line = offsets[11] + 1;
+    let ra_at_ret: Vec<i64> = steps
+        .iter()
+        .filter(|s| s.line == ret_line)
+        .map(|s| s.regs["RA"])
+        .collect();
+    let (back_in_f, back_in_main) = (
+        i64::from(jump_table_address(1)),
+        i64::from(jump_table_address(0)),
+    );
+    assert_eq!(
+        ra_at_ret,
+        vec![back_in_f, back_in_f, back_in_f, back_in_main],
+        "each ret goes to the address its activation saved: the same one at every level"
+    );
+    let last = steps.last().unwrap();
+    assert_eq!(last.regs["SP"], steps[0].regs["SP"], "every frame freed");
+    assert_eq!(
+        last.regs["arg1"],
+        i64::from(n) + i64::from(via_t0),
+        "A1 counts the runs of jt[1]"
+    );
+}
+
+#[test]
+fn test_recursion_through_the_same_return_address() {
+    assert_recursion("test_recursion_through_the_same_return_address", false);
+}
+
+#[test]
+fn test_a_jump_through_t0_to_an_open_return_address_returns_from_nothing() {
+    assert_recursion(
+        "test_a_jump_through_t0_to_an_open_return_address_returns_from_nothing",
+        true,
+    );
+}
+
+// mutual_recursion_test: A(n) calls B(n - 1), B(n) calls A(n - 1), down to
+// 0; A's calls return to jt[1], B's to jt[2]. Each activation saves RA in
+// its own stack frame.
+//
+//   BB0  load_imm(A0, n); load_imm_and_jump(RA, jt[0], BB1)        main calls A(n)
+//   BB1  add_imm_32(SP, SP, -16); store_indirect_u32(RA, SP, 0);
+//        branch_eq_imm(A0, 0, BB3)                                 A; n = 0?
+//   BB2  add_imm_32(A0, A0, -1); load_imm_and_jump(RA, jt[1], BB4) B(n - 1)
+//   BB3  (jt[1]) load_indirect_i32(RA, SP, 0); add_imm_32(SP, SP, 16); ret
+//   BB4  add_imm_32(SP, SP, -16); store_indirect_u32(RA, SP, 0);
+//        branch_eq_imm(A0, 0, BB6)                                 B; n = 0?
+//   BB5  add_imm_32(A0, A0, -1); load_imm_and_jump(RA, jt[2], BB1) A(n - 1)
+//   BB6  (jt[2]) load_indirect_i32(RA, SP, 0); add_imm_32(SP, SP, 16); ret
+//   BB7  (jt[0]) load_imm(A2, 0x66); load_imm(RA, host); ret       main again
+fn mutual_recursion_program(n: u32) -> (Vec<Instruction>, Vec<u32>) {
+    let function = |base_case: u32, callee: u32, return_address: u32| {
+        vec![
+            asm::add_imm_32(SP, SP, (-16i32) as u32),
+            asm::store_indirect_u32(RA, SP, 0),
+            asm::branch_eq_imm(A0, 0, base_case),
+            asm::add_imm_32(A0, A0, (-1i32) as u32),
+            asm::load_imm_and_jump(RA, return_address, callee),
+            asm::load_indirect_i32(RA, SP, 0),
+            asm::add_imm_32(SP, SP, 16),
+            asm::ret(),
+        ]
+    };
+    let mut code = vec![
+        // BB0: main
+        asm::load_imm(A0, n),
+        asm::load_imm_and_jump(RA, jump_table_address(0), 1),
+    ];
+    // BB1..BB3: A
+    code.extend(function(3, 4, jump_table_address(1)));
+    // BB4..BB6: B
+    code.extend(function(6, 1, jump_table_address(2)));
+    // BB7: jt[0]
+    code.extend([
+        asm::load_imm(A2, 0x66),
+        asm::load_imm(RA, RETURN_TO_HOST),
+        asm::ret(),
+    ]);
+    (code, vec![7, 3, 6])
+}
+
+#[test]
+fn test_mutual_recursion() {
+    let n = 3;
+    let (doc, _) = assert_frames(
+        "test_mutual_recursion",
+        "mutual_recursion_test",
+        mutual_recursion_program(n),
+        |t, offsets| {
+            let (a, b) = (fn_at(offsets, 2), fn_at(offsets, 10));
+            t.run([0, 1]);
+            // A(3) -> B(2) -> A(1) -> B(0), one frame deeper each.
+            t.call(&a).run([2, 3, 4, 5, 6]);
+            t.call(&b).run([10, 11, 12, 13, 14]);
+            t.call(&a).run([2, 3, 4, 5, 6]);
+            t.call(&b).run([10, 11, 12, 15, 16, 17]).ret(1);
+            // Each returns to its caller, by its own ret.
+            t.run([7, 8, 9]).ret(1);
+            t.run([15, 16, 17]).ret(1);
+            t.run([7, 8, 9]).ret(1);
+            t.run([18, 19, 20]);
+        },
+    );
+    let steps = step_snapshots(&doc);
+    let last = steps.last().unwrap();
+    assert_eq!(last.regs["SP"], steps[0].regs["SP"], "every frame freed");
+    assert_eq!(last.regs["arg2"], 0x66, "main ran on after the recursion");
+}
+
+// ===========================================================================
+// Division by zero at each width, with a dividend above 2^32
+// ===========================================================================
+
+/// A dividend above 2^32 whose low 32 bits are negative as an i32: a
+/// 64-bit remainder by zero is all of it, a 32-bit one its low 32 bits,
+/// sign-extended into the register.
+const WIDE_DIVIDEND: u64 = 0x0000_0003_8000_0005;
+
+// division_by_zero_wide_test: on the 64-bit ISA, the division forms
+// `division_by_zero_results_test` leaves out (a signed 32-bit division, an
+// unsigned 64-bit remainder and division), and remainders at both widths,
+// by zero, of `WIDE_DIVIDEND`. Each instruction is paired with its result
+// in the register and the result its event reports, at the operation's
+// width.
+fn division_by_zero_wide_program() -> Vec<(Instruction, Expect, Option<&'static str>)> {
+    let low = WIDE_DIVIDEND as u32;
+    vec![
+        (
+            asm::load_imm64(A1, WIDE_DIVIDEND),
+            Some(("arg1", q(WIDE_DIVIDEND))),
+            None,
+        ),
+        (asm::load_imm(A2, 0), None, None),
+        (
+            asm::div_signed_32(A3, A1, A2),
+            Some(("arg3", -1)),
+            Some("0xffffffff"),
+        ),
+        (
+            asm::rem_unsigned_64(A4, A1, A2),
+            Some(("arg4", q(WIDE_DIVIDEND))),
+            Some("0x380000005"),
+        ),
+        (
+            asm::rem_unsigned_32(A5, A1, A2),
+            Some(("arg5", sx(low))),
+            Some("0x80000005"),
+        ),
+        (
+            asm::rem_signed_64(S0, A1, A2),
+            Some(("S0", q(WIDE_DIVIDEND))),
+            Some("0x380000005"),
+        ),
+        (
+            asm::rem_signed_32(S1, A1, A2),
+            Some(("S1", sx(low))),
+            Some("0x80000005"),
+        ),
+        (
+            asm::div_unsigned_64(T0, A1, A2),
+            Some(("T0", -1)),
+            Some("0xffffffffffffffff"),
+        ),
+        (asm::ret(), None, None),
+    ]
+}
+
+#[test]
+fn test_division_by_zero_of_a_dividend_above_2_pow_32() {
+    let program = division_by_zero_wide_program();
+    let code: Vec<Instruction> = program.iter().map(|(i, _, _)| *i).collect();
+    let blob = build_blob_with_isa(&code, InstructionSetKind::Latest64);
+    let offsets = instruction_offsets(&blob, code.len());
+    let (doc, source_path, writer) = record_blob_and_dump_full(
+        "test_division_by_zero_of_a_dividend_above_2_pow_32",
+        "division_by_zero_wide_test",
+        &blob,
+    );
+    assert_metadata_program_ends_with(&doc, &source_path);
+    assert_step_indices_monotonic(&doc);
+    let results: Vec<(Instruction, Expect)> = program.iter().map(|(i, r, _)| (*i, *r)).collect();
+    assert_straight_line_results(&doc, &results);
+    let steps = step_snapshots(&doc);
+    assert_eq!(steps[2].regs["arg2"], 0, "the divisor is zero");
+
+    let want: Vec<(i64, String)> = program
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, _, result))| {
+            let pc = polkavm_common::program::ProgramCounter(offsets[i] as u32);
+            result.map(|result| {
+                (
+                    steps[i].index,
+                    format!(
+                        "step={} pc={:?} divisor_reg=A2 trapped=false result={result}",
+                        i + 1,
+                        Some(pc)
+                    ),
+                )
+            })
+        })
+        .collect();
+    let got: Vec<(i64, String)> = io_events(&doc)
+        .iter()
+        .map(|e| {
+            assert_eq!(e["io_kind"], "Error", "{e}");
+            assert_eq!(e["metadata"], "polkavm_divide_by_zero", "{e}");
+            (
+                e["step_id"].as_i64().expect("step_id"),
+                e["text"].as_str().expect("text").to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(got, want, "one error per division by zero, with its result");
+    assert_eq!(writer, BALANCED, "no Return without a matching Call");
 }
