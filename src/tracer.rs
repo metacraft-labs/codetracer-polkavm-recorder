@@ -1375,8 +1375,10 @@ impl PolkaVmTracer {
                     //     the offending effective address and access
                     //     size (`address=`, `access_size=`; the
                     //     dynamic-paging Segfault arm below reports
-                    //     PolkaVM's `page_address=` and `page_size=`
-                    //     instead).
+                    //     PolkaVM's `page_address=`, `page_size=` and
+                    //     `write_protected=` instead). A Trap does not
+                    //     say whether the page was mapped read-only, so
+                    //     this event carries no `write_protected=`.
                     //   * Otherwise, fall back to the generic
                     //     `polkavm_trap` event (e.g. `trap` instruction
                     //     deliberately executed, invalid opcode).
@@ -1394,8 +1396,7 @@ impl PolkaVmTracer {
                             "polkavm_segfault",
                             &format!(
                                 "step={step_count} pc={trap_pc:?} op={op_name} \
-                                 address={effective_addr:#x} \
-                                 access_size={access_size} write_protected=false"
+                                 address={effective_addr:#x} access_size={access_size}"
                             ),
                         );
                     } else {

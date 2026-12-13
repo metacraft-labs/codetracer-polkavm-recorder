@@ -3065,7 +3065,7 @@ fn test_memory_load_store_via_ct_print_full() {
 // `polkavm_segfault` Error special event with `step=N pc=...`; it
 // dropped the offending page address and page size on the floor, so the
 // frontend had nothing to point the user at.  M12 extends the arm to
-// surface `page_address`, `page_size` and `write_protected` in the
+// surface the faulting access (`op`, `address`, `access_size`) in the
 // metadata content; this fixture pins both that the arm fires AND that
 // the address details survive end-to-end through ct-print --full.
 //
@@ -3137,13 +3137,12 @@ fn test_sbrk_out_of_bounds_via_ct_print_full() {
         "segfault io event content should start with `step=`; got {text:?}"
     );
     // The Trap-arm-with-memory-access path emits the segfault metadata
-    // schema: op=, address=, access_size=, write_protected=. (The
-    // dynamic-paging Segfault arm reports PolkaVM's page_address= and
-    // page_size= instead.)  The op for our fixture is `load_u8`, the
-    // address is the literal absolute load target 0x4000_0000, and
-    // the access size is 1 byte.  write_protected is always false
-    // for this synthesised path (we cannot detect that without
-    // dynamic paging).
+    // schema: op=, address=, access_size=. (The dynamic-paging Segfault
+    // arm reports PolkaVM's page_address=, page_size= and
+    // write_protected= instead.)  The op for our fixture is `load_u8`,
+    // the address is the literal absolute load target 0x4000_0000, and
+    // the access size is 1 byte.  A Trap does not say whether the page
+    // was write-protected, so the event makes no claim about it.
     assert!(
         text.contains("op=load_u8"),
         "segfault io event content should identify the load_u8 op; got {text:?}"
@@ -3159,8 +3158,10 @@ fn test_sbrk_out_of_bounds_via_ct_print_full() {
          got {text:?}"
     );
     assert!(
-        text.contains("write_protected=false"),
-        "segfault io event content should carry write_protected=false; got {text:?}"
+        text.ends_with(" op=load_u8 address=0x40000000 access_size=1")
+            && !text.contains("write_protected"),
+        "segfault io event content should end at the access size and claim \
+         nothing about write protection, which a Trap does not report; got {text:?}"
     );
 
     // A0 must surface a non-zero value at some step (the freshly-allocated
@@ -5400,7 +5401,7 @@ fn assert_misaligned_trapping_access() {
         got[1].2.starts_with("step=1 pc=")
             && got[1]
                 .2
-                .ends_with(" op=load_u32 address=0x10001 access_size=4 write_protected=false"),
+                .ends_with(" op=load_u32 address=0x10001 access_size=4"),
         "the fault names the load and its address; got {:?}",
         got[1].2
     );
@@ -5467,7 +5468,7 @@ fn test_sbrk_out_of_bounds_emits_io_error() {
     assert!(
         text.starts_with("step=8 pc=")
             && text.ends_with(&format!(
-                " op=load_indirect_u8 address={mapped_end:#x} access_size=1 write_protected=false"
+                " op=load_indirect_u8 address={mapped_end:#x} access_size=1"
             )),
         "the event names the load and the offending address; got {text:?}"
     );
