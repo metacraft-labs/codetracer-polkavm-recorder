@@ -240,15 +240,18 @@ impl ShadowCallStack {
     /// or, when the linker inlined the callee's first block into the call
     /// site, that block's own last instruction. That instruction is the
     /// call. When it runs with RA still holding the link and control lands
-    /// on code, it opens a frame returning to `ret`, named after the code
-    /// it lands on as a fused call's callee is, and the callee's `ret` to
-    /// `ret` closes it like any other: one Call and one Return per call.
+    /// on code other than `ret`, it opens a frame returning to `ret`, named
+    /// after the code it lands on as a fused call's callee is, and the
+    /// callee's `ret` to `ret` closes it like any other: one Call and one
+    /// Return per call.
     ///
     /// The link opens no frame when its block ends by jumping through RA
-    /// (the callee inlined whole, whose `ret` now jumps from the caller's
-    /// block straight to `ret`; or computed dispatch), by a fused call (an
-    /// inlined callee's own call), or after RA changed. Its return then
-    /// changes no frame (see `transition`).
+    /// or lands on `ret` itself (the callee inlined whole: its `ret` jumps
+    /// from the caller's block straight to `ret`, through RA or as the
+    /// direct jump the linker folds it into once RA holds a known address;
+    /// or computed dispatch), by a fused call (an inlined callee's own
+    /// call), or after RA changed. Its return then changes no frame (see
+    /// `transition`).
     fn unfused_call(
         &mut self,
         instruction: &Instruction,
@@ -281,7 +284,8 @@ impl ShadowCallStack {
             _ => false,
         };
         let landing = landing?;
-        if jumps_through_ra || reg(Reg::RA) as u32 != link {
+        let lands_on_return = self.resolve(link) == Some(landing);
+        if jumps_through_ra || lands_on_return || reg(Reg::RA) as u32 != link {
             return None;
         }
         self.frames.push(Some(link));
@@ -2264,6 +2268,23 @@ mod tests {
                 FrameTransition::None
             );
             assert_eq!(stack.frames, vec![Some(HOST)]);
+        }
+
+        #[test]
+        fn an_unfused_link_whose_block_lands_on_its_return_address_opens_no_frame() {
+            // The callee inlined whole, its ret folded into a direct jump to
+            // the linked address 2: jump-table entry 0, at program counter
+            // 10. Likewise a fallthrough into the return block.
+            for end in [Instruction::jump(10), Instruction::fallthrough] {
+                let mut stack = entered_with_unfused_return_2();
+                step(&mut stack, link(2), HOST, None);
+                assert_eq!(
+                    step(&mut stack, end, 2, Some(10)),
+                    FrameTransition::None,
+                    "{end}"
+                );
+                assert_eq!(stack.frames, vec![Some(HOST)], "{end}");
+            }
         }
 
         #[test]

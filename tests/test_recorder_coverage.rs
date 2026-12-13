@@ -6537,14 +6537,18 @@ fn assert_out_of_gas_at_each_frame_boundary() {
 //
 // `<tail>` is `jump BB4` (`Split`); `load_imm(A1, 7); jump BB4`, as when the
 // linker inlines the callee's first instruction into the call site
-// (`FirstInstructionInlined`); or `load_imm(A1, 7); jump_indirect(RA, 0)`,
-// the callee inlined whole, whose `ret` now jumps from main's own block
-// back to jt[0] (`InlinedWhole`): no call runs and BB4 never does.
+// (`FirstInstructionInlined`); `load_imm(A1, 7); jump_indirect(RA, 0)`, the
+// callee inlined whole, whose `ret` now jumps from main's own block back to
+// jt[0] (`InlinedWhole`); or `load_imm(A1, 7); jump BB2`, the same with the
+// `ret` folded into a direct jump, as the linker does once RA holds a known
+// address (`InlinedWholeRetFolded`). Inlined whole, no call runs and BB4
+// never does.
 #[derive(Clone, Copy, PartialEq)]
 enum UnfusedCall {
     Split,
     FirstInstructionInlined,
     InlinedWhole,
+    InlinedWholeRetFolded,
 }
 
 fn unfused_call_loop_program(iterations: u32, shape: UnfusedCall) -> (Vec<Instruction>, Vec<u32>) {
@@ -6564,6 +6568,9 @@ fn unfused_call_loop_program(iterations: u32, shape: UnfusedCall) -> (Vec<Instru
         UnfusedCall::InlinedWhole => {
             code.extend([asm::load_imm(A1, 7), asm::jump_indirect(RA, 0)]);
         }
+        UnfusedCall::InlinedWholeRetFolded => {
+            code.extend([asm::load_imm(A1, 7), asm::jump(2)]);
+        }
     }
     code.extend([
         // BB2: jt[0], where each call returns
@@ -6581,8 +6588,8 @@ fn unfused_call_loop_program(iterations: u32, shape: UnfusedCall) -> (Vec<Instru
 
 /// Record `unfused_call_loop_program` with 1000 iterations and assert its
 /// exact event stream and the function and depth of every step: each
-/// iteration enters the callee once and returns from it once (with
-/// `InlinedWhole`, every step stays in main).
+/// iteration enters the callee once and returns from it once (inlined
+/// whole, every step stays in main).
 fn assert_unfused_call_loop(test_name: &str, shape: UnfusedCall) {
     let iterations = 1000;
     let (doc, _) = assert_frames(
@@ -6598,7 +6605,10 @@ fn assert_unfused_call_loop(test_name: &str, shape: UnfusedCall) {
             t.run(0..3);
             for _ in 0..iterations {
                 t.run(bb1.clone());
-                if shape != UnfusedCall::InlinedWhole {
+                if matches!(
+                    shape,
+                    UnfusedCall::Split | UnfusedCall::FirstInstructionInlined
+                ) {
                     t.call(&callee).run(bb4.clone()).ret(1);
                 }
                 t.run(bb2.clone());
@@ -6632,6 +6642,14 @@ fn test_a_callee_inlined_whole_opens_no_frame() {
     assert_unfused_call_loop(
         "test_a_callee_inlined_whole_opens_no_frame",
         UnfusedCall::InlinedWhole,
+    );
+}
+
+#[test]
+fn test_a_callee_inlined_whole_with_its_ret_folded_into_a_jump_opens_no_frame() {
+    assert_unfused_call_loop(
+        "test_a_callee_inlined_whole_with_its_ret_folded_into_a_jump_opens_no_frame",
+        UnfusedCall::InlinedWholeRetFolded,
     );
 }
 
