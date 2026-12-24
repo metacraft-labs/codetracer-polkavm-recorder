@@ -50,14 +50,6 @@ jobs:
     runs-on: [self-hosted, nixos]
 
     steps:
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -71,11 +63,10 @@ jobs:
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
-          # Re-mints the job's Nix GitHub credential before the one-hour
-          # App token expires (setup-dev-env's credential broker).
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          # No GitHub token: every repository this action reads here (the
+          # siblings below and the recorder's own flake inputs) is public.
+          # The one step that reads private repositories, "Build codetracer",
+          # gets its own short-lived token from refresh-build-auth.
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           attic-token: ${{ secrets.ATTIC_TOKEN }}
@@ -102,30 +93,38 @@ jobs:
           cp -a "$SRC" "$DEST"
 
       - name: Build codetracer
-        run: |
-          cd "$GITHUB_WORKSPACE/../codetracer"
-          OVERRIDE="--override-input codetracer-trace-format path:./libs/codetracer-trace-format"
-          # Force-skip every non-default substituter so nix fetches
-          # the noir source from origin and computes the correct hash
-          # itself. cache.nixos.org alone is sufficient for the
-          # standard nixpkgs paths in this build.
-          SUBST_OVERRIDE="--option accept-flake-config false --option substituters https://cache.nixos.org"
-          # The runner's per-user fetcher cache
-          # (~/.cache/nix/fetcher-cache-v2.sqlite) holds a stale
-          # narinfo for the noir git+https input that contradicts the
-          # lockfile.  ``--refresh`` forces nix to re-resolve every
-          # flake input from origin even when the local cache has an
-          # entry, so the cached narHash gets replaced by what
-          # upstream currently serves.
-          REFRESH="--refresh"
-          nix build $SUBST_OVERRIDE $REFRESH -L ".?submodules=1#codetracer" $OVERRIDE -o result-ct
-          nix build $SUBST_OVERRIDE -L ".?submodules=1#db-backend" $OVERRIDE -o result-db
-          # Merge both outputs into a single bin directory so the extension
-          # can find both ct and db-backend via a single runnablePath.
-          mkdir -p combined-bin
-          ln -sf "$PWD"/result-ct/bin/* combined-bin/
-          ln -sf "$PWD"/result-db/bin/* combined-bin/
-          echo "$PWD/combined-bin" >> "$GITHUB_PATH"
+        # codetracer's flake.lock, at the revision repro.lock pins, names these
+        # private inputs. The token is minted for them alone, lives only while
+        # this command runs, and is revoked when it ends.
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@021577a76ba4b2beb7fbffd6916f7d11e903c3be
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          repositories: codetracer-native-backend codetracer-native-recorder codetracer-visual-replay
+          run: |
+            cd "$GITHUB_WORKSPACE/../codetracer"
+            OVERRIDE="--override-input codetracer-trace-format path:./libs/codetracer-trace-format"
+            # Force-skip every non-default substituter so nix fetches
+            # the noir source from origin and computes the correct hash
+            # itself. cache.nixos.org alone is sufficient for the
+            # standard nixpkgs paths in this build.
+            SUBST_OVERRIDE="--option accept-flake-config false --option substituters https://cache.nixos.org"
+            # The runner's per-user fetcher cache
+            # (~/.cache/nix/fetcher-cache-v2.sqlite) holds a stale
+            # narinfo for the noir git+https input that contradicts the
+            # lockfile.  ``--refresh`` forces nix to re-resolve every
+            # flake input from origin even when the local cache has an
+            # entry, so the cached narHash gets replaced by what
+            # upstream currently serves.
+            REFRESH="--refresh"
+            nix build $SUBST_OVERRIDE $REFRESH -L ".?submodules=1#codetracer" $OVERRIDE -o result-ct
+            nix build $SUBST_OVERRIDE -L ".?submodules=1#db-backend" $OVERRIDE -o result-db
+            # Merge both outputs into a single bin directory so the extension
+            # can find both ct and db-backend via a single runnablePath.
+            mkdir -p combined-bin
+            ln -sf "$PWD"/result-ct/bin/* combined-bin/
+            ln -sf "$PWD"/result-db/bin/* combined-bin/
+            echo "$PWD/combined-bin" >> "$GITHUB_PATH"
 
       - name: Install extension dependencies
         run: |
