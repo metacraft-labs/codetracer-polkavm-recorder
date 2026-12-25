@@ -39,6 +39,12 @@
             pkgs.rustfmt
             pkgs.clippy
             pkgs.pkg-config
+            # `just verify-packaging-sources` (run by `just lint`): python3
+            # runs the `verify-package` recipe and ruby syntax-checks the
+            # Homebrew formula. The check fails rather than skips without
+            # them, so the shell provides them instead of the host.
+            pkgs.python3
+            pkgs.ruby
             pkgs.lld # links PolkaVM guests (test-programs/rust-guest)
           ];
 
