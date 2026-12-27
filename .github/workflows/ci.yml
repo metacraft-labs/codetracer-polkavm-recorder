@@ -23,14 +23,32 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The Linux arm64 leg runs on the runner this job chooses: GitHub's hosted
+  # ubuntu-24.04-arm for a public repository, our own arm64 runners otherwise.
+  choose-linux-arm64:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: ubuntu-24.04-arm
+      fallback: '["self-hosted","linux","arm64"]'
+
   lint-and-test:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    name: Lint and test (${{ join(matrix.runner, '-') }})
+    needs: choose-linux-arm64
+    name: Lint and test (${{ matrix.leg }})
     strategy:
       fail-fast: false
       matrix:
-        runner: [[self-hosted, linux, x64], [self-hosted, linux, arm64], [self-hosted, macos, arm64]]
-    runs-on: ${{ matrix.runner }}
+        include:
+          - leg: self-hosted-linux-x64
+            runner: [self-hosted, linux, x64]
+          - leg: linux-arm64
+            # no `runner`: choose-linux-arm64 names it
+          - leg: self-hosted-macos-arm64
+            runner: [self-hosted, macos, arm64]
+    runs-on: ${{ matrix.runner || fromJSON(needs.choose-linux-arm64.outputs.runs_on) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -107,7 +125,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: test-logs-${{ join(matrix.runner, '-') }}
+          name: test-logs-${{ matrix.leg }}
           path: target/
           retention-days: 1
 
@@ -117,7 +135,7 @@ jobs:
         uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@24155c68b2084a6fc60767c203e3d1d8505198ca # dev on 2026-12-25
         with:
           path: target/
-          prefix: test-logs-${{ join(matrix.runner, '-') }}/${{ github.run_id }}
+          prefix: test-logs-${{ matrix.leg }}/${{ github.run_id }}
           endpoint: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
           bucket: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
