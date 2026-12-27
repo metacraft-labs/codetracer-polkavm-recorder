@@ -9978,6 +9978,14 @@ pub enum TargetInstructionSet {
 }
 
 pub fn program_from_elf(config: Config, isa: TargetInstructionSet, data: &[u8]) -> Result<Vec<u8>, ProgramFromElfError> {
+    program_from_elf_with_debug(config, isa, data).map(|(blob, _)| blob)
+}
+
+pub fn program_from_elf_with_debug(
+    config: Config,
+    isa: TargetInstructionSet,
+    data: &[u8],
+) -> Result<(Vec<u8>, crate::dwarf::LinkedDebugMetadata), ProgramFromElfError> {
     match Elf::parse::<object::elf::FileHeader32<object::endian::LittleEndian>>(data) {
         Ok(elf) => program_from_elf_internal(config, isa, elf),
         Err(ProgramFromElfError(ProgramFromElfErrorKind::FailedToParseElf(e))) if e.to_string() == "Unsupported ELF header" => {
@@ -9988,7 +9996,11 @@ pub fn program_from_elf(config: Config, isa: TargetInstructionSet, data: &[u8]) 
     }
 }
 
-fn program_from_elf_internal(config: Config, isa: TargetInstructionSet, mut elf: Elf) -> Result<Vec<u8>, ProgramFromElfError> {
+fn program_from_elf_internal(
+    config: Config,
+    isa: TargetInstructionSet,
+    mut elf: Elf,
+) -> Result<(Vec<u8>, crate::dwarf::LinkedDebugMetadata), ProgramFromElfError> {
     let is_rv64 = elf.is_64();
     let bitness = if is_rv64 { Bitness::B64 } else { Bitness::B32 };
 
@@ -10804,10 +10816,12 @@ fn program_from_elf_internal(config: Config, isa: TargetInstructionSet, mut elf:
     }
 
     let mut location_map: HashMap<SectionTarget, Arc<[Location]>> = HashMap::new();
+    let mut debug_functions: Vec<crate::dwarf::DebugFunction> = Vec::new();
     if !config.strip {
         let mut string_cache = crate::utils::StringCache::default();
         let dwarf_info = crate::dwarf::load_dwarf(&mut string_cache, &elf, &relocations, &section_map)?;
         location_map = dwarf_info.location_map;
+        debug_functions = dwarf_info.functions;
 
         // If there is no DWARF info present try to use the symbol table as a fallback.
         for (source, name) in parse_function_symbols(&elf)? {
@@ -10901,10 +10915,15 @@ fn program_from_elf_internal(config: Config, isa: TargetInstructionSet, mut elf:
     assert_eq!(export_count, exports.len());
 
     let mut locations_for_instruction: Vec<Option<Arc<[Location]>>> = Vec::with_capacity(code.len());
+    let mut source_for_instruction: Vec<(u32, u64)> = Vec::with_capacity(code.len());
     let mut raw_code = Vec::with_capacity(code.len());
 
     for (nth_inst, (source_stack, inst)) in code.into_iter().enumerate() {
         raw_code.push(inst);
+        source_for_instruction.push((
+            source_stack.top().section_index.raw() as u32,
+            source_stack.top().offset_range.start,
+        ));
 
         let mut function_name = None;
         if !config.strip {
@@ -11043,7 +11062,23 @@ fn program_from_elf_internal(config: Config, isa: TargetInstructionSet, mut elf:
         }
     }
 
-    Ok(raw_blob)
+    let pc_to_source = if !config.strip && offsets.len() == source_for_instruction.len() {
+        offsets
+            .iter()
+            .zip(source_for_instruction.iter())
+            .map(|((pc, _), (sec, off))| (pc.0, *sec, *off))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Ok((
+        raw_blob,
+        crate::dwarf::LinkedDebugMetadata {
+            functions: debug_functions,
+            pc_to_source,
+        },
+    ))
 }
 
 fn simplify_path(path: &str) -> Cow<str> {

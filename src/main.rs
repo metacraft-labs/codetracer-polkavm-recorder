@@ -339,7 +339,7 @@ fn replay(args: ReplayArgs) -> Result<()> {
             .step_by(2)
             .map(|i| {
                 u8::from_str_radix(&hex_str[i..i + 2], 16)
-                    .with_context(|| format!("invalid hex in calldata: '{}'", &args.calldata))
+                    .with_context(|| format!("invalid hex in calldata: '{}'", args.calldata))
             })
             .collect::<Result<Vec<_>>>()?
     };

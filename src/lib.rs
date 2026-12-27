@@ -4,6 +4,7 @@
 //! converts them into the CodeTracer trace format for debugging and analysis.
 
 pub mod dwarf_variables;
+pub mod elf_debug;
 pub mod host_functions;
 pub mod ink_testing;
 pub mod recorder;

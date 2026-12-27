@@ -1,0 +1,27 @@
+# `calls_test.rs` built for PolkaVM like `../rust-guest` builds flow_test.rs
+# (same target spec, `../rust-guest/riscv32emac-unknown-none-polkavm.json`):
+# a guest whose calls include indirect ones, through a function pointer.
+#
+#   RUSTC_BOOTSTRAP=1 cargo build --release -Zbuild-std=core,alloc \
+#     --target ../rust-guest/riscv32emac-unknown-none-polkavm.json
+[package]
+name = "calls_test"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "../rust/calls_test.rs"
+
+[dependencies]
+polkavm-derive = "0.32"
+
+[profile.release]
+opt-level = 0
+debug = 2
+panic = "abort"
+strip = false
+
+# Not part of the recorder's package.
+[workspace]
