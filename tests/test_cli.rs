@@ -577,6 +577,143 @@ fn test_env_disabled_skips_recording() {
     );
 }
 
+/// `--out-dir` wins over `CODETRACER_POLKAVM_RECORDER_OUT_DIR`.
+/// `src/main.rs` documents that the CLI flag always wins; the existing
+/// env-var test only covers the flag-omitted fallback.
+#[test]
+fn test_cli_out_dir_wins_over_env() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let cli_out_dir = tmp_dir.path().join("via-cli");
+    let env_out_dir = tmp_dir.path().join("via-env");
+
+    let blob_path = tmp_dir.path().join("simple.polkavm");
+    std::fs::write(&blob_path, build_add_program_blob()).unwrap();
+
+    let output = cargo_bin()
+        .args(["record"])
+        .arg(&blob_path)
+        .args(["--out-dir"])
+        .arg(&cli_out_dir)
+        .env("CODETRACER_POLKAVM_RECORDER_OUT_DIR", &env_out_dir)
+        .env_remove("CODETRACER_POLKAVM_RECORDER_DISABLED")
+        .output()
+        .expect("failed to run recorder");
+
+    assert!(
+        output.status.success(),
+        "recorder should succeed when both --out-dir and \
+         CODETRACER_POLKAVM_RECORDER_OUT_DIR are set; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let cli_ct: Vec<_> = std::fs::read_dir(&cli_out_dir)
+        .unwrap_or_else(|e| {
+            panic!(
+                "expected --out-dir {:?} to exist after record: {e}",
+                cli_out_dir
+            )
+        })
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "ct"))
+        .collect();
+    assert!(
+        !cli_ct.is_empty(),
+        "expected --out-dir {:?} to receive the .ct trace bundle",
+        cli_out_dir
+    );
+
+    let env_has_ct = env_out_dir.exists()
+        && std::fs::read_dir(&env_out_dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .any(|e| e.path().extension().is_some_and(|ext| ext == "ct"))
+            })
+            .unwrap_or(false);
+    assert!(
+        !env_has_ct,
+        "CODETRACER_POLKAVM_RECORDER_OUT_DIR {:?} must not receive the \
+         trace when --out-dir is given",
+        env_out_dir
+    );
+}
+
+/// README and `--help` say `CODETRACER_POLKAVM_RECORDER_DISABLED` set to
+/// `1` or `true` skips recording. The existing test only covers `1`.
+#[test]
+fn test_env_disabled_true_skips_recording() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let out_dir = tmp_dir.path().join("should-stay-empty");
+
+    let blob_path = tmp_dir.path().join("simple.polkavm");
+    std::fs::write(&blob_path, build_add_program_blob()).unwrap();
+
+    let output = cargo_bin()
+        .args(["record"])
+        .arg(&blob_path)
+        .args(["--out-dir"])
+        .arg(&out_dir)
+        .env("CODETRACER_POLKAVM_RECORDER_DISABLED", "true")
+        .output()
+        .expect("failed to run recorder");
+
+    assert!(
+        output.status.success(),
+        "recorder should succeed when CODETRACER_POLKAVM_RECORDER_DISABLED=true; \
+         stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let no_artefacts = !out_dir.exists()
+        || (std::fs::read_dir(&out_dir)
+            .map(|rd| rd.filter_map(|e| e.ok()).next().is_none())
+            .unwrap_or(true));
+    assert!(
+        no_artefacts,
+        "no trace artefacts should be written when \
+         CODETRACER_POLKAVM_RECORDER_DISABLED=true; got files in {:?}",
+        out_dir
+    );
+}
+
+/// README: with recording disabled the recorder still validates inputs
+/// and exits cleanly. A missing blob must still fail; skipping the
+/// existence check would report success for a path that does not exist.
+#[test]
+fn test_env_disabled_still_rejects_missing_blob() {
+    let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let missing = tmp_dir.path().join("no-such.polkavm");
+    let out_dir = tmp_dir.path().join("should-stay-empty");
+
+    let output = cargo_bin()
+        .args(["record"])
+        .arg(&missing)
+        .args(["--out-dir"])
+        .arg(&out_dir)
+        .env("CODETRACER_POLKAVM_RECORDER_DISABLED", "1")
+        .output()
+        .expect("failed to run recorder");
+
+    assert!(
+        !output.status.success(),
+        "disabled recording of a missing blob must fail; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("blob file not found") || stderr.contains("no-such.polkavm"),
+        "error should name the missing blob; got: {stderr}"
+    );
+    assert!(
+        !out_dir.exists()
+            || std::fs::read_dir(&out_dir)
+                .map(|rd| rd.filter_map(|e| e.ok()).next().is_none())
+                .unwrap_or(true),
+        "a failed disabled run must not write traces to {:?}",
+        out_dir
+    );
+}
+
 /// `--format` is no longer accepted at any level — clap must reject it.
 /// Convention: §4 (CTFS-only).  Pre-2026-05-08 the flag existed at all
 /// three subcommand levels (`record`, `trace-ink`, `replay`); we
