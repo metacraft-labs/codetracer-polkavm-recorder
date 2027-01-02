@@ -7,7 +7,7 @@
 //! - Live variable values by evaluating DWARF location expressions against
 //!   `polkavm::RawInstance` registers and guest RAM.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use codetracer_trace_types::{
@@ -17,10 +17,16 @@ use codetracer_trace_writer_nim::trace_writer::TraceWriter;
 use polkavm::Reg;
 use polkavm_linker::{DebugFunction, DebugLine, DebugType, DebugVariable, LinkedDebugMetadata};
 
-use crate::arguments::{NO_SIZE, Reason};
+use crate::arguments::{NO_PLACE, NO_SIZE, Reason, TOO_LARGE};
 use crate::source_map::debug_info_path;
+use crate::stores::Stores;
 
-const NO_KIND: Reason = "the recorder doesn't read values of its type";
+const NO_MEMORY: Reason = "its place can't be read";
+pub const NO_KIND: Reason = "the recorder doesn't read values of its type";
+/// An optimizing compiler can write a loop's body several times in a row, and
+/// its code doesn't say where a round begins. It can also leave out a store.
+const OPTIMIZED: Reason =
+    "the program is optimized, and its place can hold the value of an earlier round of a loop";
 
 /// Indexed DWARF debug info for an ELF-backed PolkaVM program.
 pub struct ElfDebugInfo {
@@ -29,6 +35,9 @@ pub struct ElfDebugInfo {
     pub pc_to_source: HashMap<u32, (u32, u64)>,
     /// The source position of each instruction that has one.
     pub lines: Vec<DebugLine>,
+    /// The source files with a function that looks optimized. One function can
+    /// look as if it weren't.
+    optimized_files: HashSet<Option<String>>,
 }
 
 impl ElfDebugInfo {
@@ -41,10 +50,17 @@ impl ElfDebugInfo {
             .into_iter()
             .map(|(pc, sec, off)| (pc, (sec, off)))
             .collect();
+        let optimized_files = (meta.functions.iter())
+            .filter(|func| {
+                func.has_other_signature || has_places(func, is_led_to_by_frame) == Some(false)
+            })
+            .map(|func| func.decl_file.clone())
+            .collect();
         Some(Self {
             functions: meta.functions,
             pc_to_source,
             lines: meta.lines,
+            optimized_files,
         })
     }
 
@@ -99,20 +115,108 @@ impl ElfDebugInfo {
     }
 
     /// Evaluate a variable's DWARF location expression and read its raw bytes
-    /// from the live PolkaVM instance.
-    pub fn read_variable_bytes(
+    /// from the live PolkaVM instance. `index` is the variable's in `func`, and
+    /// `since` the number of the store before which none counts for it.
+    /// An error says why there is no value, or none yet. `None` is for a type
+    /// without bytes.
+    pub(crate) fn read_variable_bytes(
+        &self,
         func: &DebugFunction,
-        var: &DebugVariable,
+        index: usize,
         instance: &mut polkavm::RawInstance,
         cfa: u64,
-    ) -> Option<Vec<u8>> {
-        let size = type_byte_size(&var.ty) as usize;
-        if size == 0 || size > 256 {
-            return None;
+        stores: &Stores,
+        since: u64,
+    ) -> Result<Option<Vec<u8>>, Reason> {
+        let var = &func.variables[index];
+        if has_no_bytes(&var.ty) {
+            return Ok(None);
         }
-        let frame_base = eval_frame_base(&func.frame_base_expr, instance, cfa);
-        let loc = eval_location(&var.location_expr, instance, frame_base, cfa)?;
-        match loc {
+        let place = self.stored_place(func, index, instance, cfa, stores, since)?;
+        let size = type_byte_size(&var.ty) as usize;
+        match Self::bytes_at(place, size, instance) {
+            Some(bytes) if bytes.len() == size => Ok(Some(bytes)),
+            _ => Err(NO_MEMORY),
+        }
+    }
+
+    /// The place of a variable, if all of it is stored there.
+    pub(crate) fn stored_place(
+        &self,
+        func: &DebugFunction,
+        index: usize,
+        instance: &mut polkavm::RawInstance,
+        cfa: u64,
+        stores: &Stores,
+        since: u64,
+    ) -> Result<EvalLoc, Reason> {
+        let var = &func.variables[index];
+        let size = type_byte_size(&var.ty) as usize;
+        if size == 0 {
+            return Err(NO_SIZE);
+        }
+        if size > 256 {
+            return Err(TOO_LARGE);
+        }
+        if self.optimized_files.contains(&func.decl_file) {
+            return Err(OPTIMIZED);
+        }
+        let stack_pointer = instance.reg(Reg::SP) as u32;
+        let place = |var: &DebugVariable, instance: &mut polkavm::RawInstance| {
+            let mut frame = Followed {
+                instance,
+                stores,
+                since,
+                missing: None,
+            };
+            let frame_base = eval_frame_base(&func.frame_base_expr, &mut frame, cfa);
+            let place = eval_location(&var.location_expr, &mut frame, frame_base, cfa);
+            (place, frame.missing)
+        };
+        let (at, missing) = place(var, instance);
+        if let Some(reason) = missing {
+            // A pointer in the frame says where it is.
+            return Err(reason);
+        }
+        let at = at.ok_or(NO_PLACE)?;
+        if let EvalLoc::Address(at) = at {
+            let at = at as u32;
+            // Another variable of the function can have the same place, in a
+            // block of its own. Then only the stores in this one's block count.
+            let is_shared = (func.variables.iter().enumerate()).any(|(other, variable)| {
+                other != index
+                    && variable.scope_ranges != var.scope_ranges
+                    && matches!(place(variable, instance).0, Some(EvalLoc::Address(start))
+                        if (start as u32) < at.saturating_add(size as u32)
+                            && at < (start as u32).saturating_add(type_byte_size(&variable.ty)))
+            });
+            let counts = |pc: Option<u32>| {
+                !is_shared || {
+                    let store = pc.and_then(|pc| self.source_at_pc(pc));
+                    store.is_some_and(|store| Self::is_in_block(var, store))
+                }
+            };
+            if let Some(reason) = stores.missing(at, &var.ty, stack_pointer, since, &counts) {
+                return Err(reason);
+            }
+        }
+        Ok(at)
+    }
+
+    /// Whether the instruction at `offset` of `section` in the ELF is in the
+    /// block `var` is declared in.
+    pub(crate) fn is_in_block(var: &DebugVariable, (section, offset): (u32, u64)) -> bool {
+        var.scope_ranges.is_empty()
+            || (var.scope_ranges.iter())
+                .any(|&(of, start, end)| of == section && (start..end).contains(&offset))
+    }
+
+    fn bytes_at(
+        place: EvalLoc,
+        size: usize,
+        instance: &mut polkavm::RawInstance,
+    ) -> Option<Vec<u8>> {
+        match place {
             EvalLoc::Register(reg_num) => {
                 let val = read_riscv_reg(instance, reg_num)?;
                 let bytes = val.to_le_bytes();
@@ -183,40 +287,76 @@ impl ElfDebugInfo {
     /// what it returns, only the compiler's own mark (`DW_CC_nocall`) says so,
     /// and with a compiler that doesn't set it a wrong value would be shown.
     fn returns_as_declared(&self, func: &DebugFunction) -> bool {
-        let in_frame = |func: &DebugFunction| {
-            // A large one that is passed has no such place in any program.
-            let small = func
-                .variables
-                .iter()
-                .filter(|variable| (1..=8).contains(&type_byte_size(&variable.ty)));
-            let places: Vec<bool> = small
-                .map(|variable| is_in_frame(&variable.location_expr))
-                .collect();
-            (!places.is_empty()).then(|| places.iter().all(|is_in_frame| *is_in_frame))
-        };
         if func.has_other_signature {
             return false;
         }
-        in_frame(func).unwrap_or_else(|| {
+        has_places(func, is_in_frame).unwrap_or_else(|| {
             self.functions
                 .iter()
                 .filter(|other| other.decl_file == func.decl_file)
-                .all(|other| !other.has_other_signature && in_frame(other) != Some(false))
+                .all(|other| {
+                    !other.has_other_signature && has_places(other, is_in_frame) != Some(false)
+                })
         })
     }
 }
 
-/// Whether a variable's place is at a fixed distance from its function's
-/// frame base, stack pointer or frame pointer: `DW_OP_fbreg`, `DW_OP_breg2` or
-/// `DW_OP_breg8` with its distance, and nothing else. With another operation
-/// behind it, it can be a value that is worked out.
-fn is_in_frame(place: &[u8]) -> bool {
-    let [0x91 | 0x72 | 0x78, distance @ ..] = place else {
+/// Whether the place of each of a function's small variables is such a one.
+/// `None` if it has no small ones: a large one that is passed can have several
+/// places in any program.
+fn has_places(func: &DebugFunction, is_such: impl Fn(&[u8]) -> bool) -> Option<bool> {
+    let mut small = (func.variables.iter())
+        .filter(|variable| (1..=8).contains(&type_byte_size(&variable.ty)))
+        .peekable();
+    small.peek()?;
+    Some(small.all(|variable| is_such(&variable.location_expr)))
+}
+
+/// Whether a variable's place is in its function's frame, or is reached from
+/// there by pointers, each at a distance from where the last one points to.
+/// A closure has such a way to what it uses from outside: its frame has the
+/// closure's address, and the closure has addresses, or the values themselves.
+/// Without optimization the compiler describes the place of each small
+/// variable of a function like this.
+fn is_led_to_by_frame(place: &[u8]) -> bool {
+    const DEREF: u8 = 0x06;
+    const PLUS_UCONST: u8 = 0x23;
+    let Some(mut rest) = after_frame_place(place) else {
         return false;
     };
-    // One number: each of its bytes but the last has the highest bit.
-    let ends = |byte: &u8| byte & 0x80 == 0;
-    distance.iter().position(ends) == distance.len().checked_sub(1) && !distance.is_empty()
+    loop {
+        rest = match rest {
+            [] => return true,
+            [DEREF, rest @ ..] => rest,
+            [PLUS_UCONST, rest @ ..] => match after_number(rest) {
+                Some(rest) => rest,
+                None => return false,
+            },
+            _ => return false,
+        };
+    }
+}
+
+/// Whether a variable's place is at a fixed distance from its function's
+/// frame base, stack pointer or frame pointer, and nothing else. With another
+/// operation behind it, it can be a value that is worked out.
+fn is_in_frame(place: &[u8]) -> bool {
+    after_frame_place(place).is_some_and(<[u8]>::is_empty)
+}
+
+/// What follows `DW_OP_fbreg`, `DW_OP_breg2` or `DW_OP_breg8` and its distance
+/// at the beginning of a place.
+fn after_frame_place(place: &[u8]) -> Option<&[u8]> {
+    match place {
+        [0x91 | 0x72 | 0x78, distance @ ..] => after_number(distance),
+        _ => None,
+    }
+}
+
+/// What follows a number: each of its bytes but the last has the highest bit.
+fn after_number(bytes: &[u8]) -> Option<&[u8]> {
+    let last = bytes.iter().position(|byte| byte & 0x80 == 0)?;
+    Some(&bytes[last + 1..])
 }
 
 /// Whether a type is known to have no bytes.
@@ -276,6 +416,39 @@ impl Machine for polkavm::RawInstance {
 
     fn read(&mut self, address: u32, length: u32) -> Option<Vec<u8>> {
         self.read_memory(address, length).ok()
+    }
+}
+
+/// The registers and the memory now. Notes why, when it reads something from
+/// the stack that doesn't count as stored.
+struct Followed<'a> {
+    instance: &'a mut polkavm::RawInstance,
+    stores: &'a Stores,
+    since: u64,
+    missing: Option<Reason>,
+}
+
+impl Machine for Followed<'_> {
+    fn is_64_bit(&self) -> bool {
+        self.instance.is_64_bit()
+    }
+
+    fn register(&self, register: Reg) -> Option<u64> {
+        Some(self.instance.reg(register))
+    }
+
+    fn read(&mut self, address: u32, length: u32) -> Option<Vec<u8>> {
+        let word = DebugType::Pointer {
+            name: String::new(),
+            size: length,
+        };
+        let stack_pointer = self.instance.reg(Reg::SP) as u32;
+        let missing = (self.stores).missing(address, &word, stack_pointer, self.since, &|_| true);
+        if missing.is_some() {
+            self.missing = missing;
+            return None;
+        }
+        self.instance.read_memory(address, length).ok()
     }
 }
 
@@ -648,6 +821,7 @@ pub fn decode_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stores::OF_ANOTHER;
     use codetracer_trace_writer_nim::{TraceEventsFileFormat, create_trace_writer};
 
     #[test]
@@ -701,6 +875,154 @@ mod tests {
             ..local
         };
         assert!(ElfDebugInfo::is_var_in_scope(&param, 3, 0x110, 15, false));
+    }
+
+    /// An optimizing compiler gives one place to two variables whose blocks don't
+    /// overlap. Each one's value is what is stored in its own block.
+    #[test]
+    fn a_shared_place_holds_the_variable_of_the_block_that_stored_it() {
+        let variable = |name: &str, at: u8, start: u64, end: u64| DebugVariable {
+            name: name.to_string(),
+            is_parameter: false,
+            decl_line: 1,
+            ty: DebugType::UnsignedInt {
+                name: "u32".to_string(),
+                size: 4,
+            },
+            location_expr: vec![0x91, at],
+            scope_ranges: vec![(1, start, end)],
+        };
+        let info = ElfDebugInfo::from_metadata(LinkedDebugMetadata {
+            functions: vec![DebugFunction {
+                name: "f".to_string(),
+                decl_file: None,
+                decl_line: 1,
+                return_type: None,
+                // DW_OP_reg2, the stack pointer
+                frame_base_expr: vec![0x52],
+                ranges: vec![(1, 0, 0x40)],
+                variables: vec![
+                    variable("first", 8, 0x10, 0x20),
+                    variable("second", 8, 0x20, 0x40),
+                    variable("alone", 16, 0x10, 0x20),
+                ],
+                has_other_signature: false,
+            }],
+            // An instruction before the blocks, one in each.
+            pc_to_source: vec![(1, 1, 0x0c), (2, 1, 0x14), (3, 1, 0x28)],
+            lines: vec![],
+        })
+        .unwrap();
+        let mut instance = crate::arguments::tests::instance();
+        let sp = instance.reg(Reg::SP) as u32;
+        let mut stores = Stores::default();
+        let mut shown = |stores: &Stores, index: usize| {
+            let func = &info.functions[0];
+            let value = info.read_variable_bytes(func, index, &mut instance, 0, stores, 0);
+            value.map(|bytes| bytes.is_some())
+        };
+        // Stored outside their blocks: that says nothing for a shared place.
+        for pc in [Some(1), None] {
+            stores.store(sp + 8, 4, sp, pc);
+            stores.store(sp + 16, 4, sp, pc);
+            assert_eq!(shown(&stores, 0), Err(OF_ANOTHER));
+            assert_eq!(shown(&stores, 1), Err(OF_ANOTHER));
+            assert_eq!(shown(&stores, 2), Ok(true));
+        }
+        stores.store(sp + 8, 4, sp, Some(2));
+        assert_eq!(shown(&stores, 0), Ok(true));
+        assert_eq!(shown(&stores, 1), Err(OF_ANOTHER));
+        stores.store(sp + 8, 4, sp, Some(3));
+        assert_eq!(shown(&stores, 0), Err(OF_ANOTHER));
+        assert_eq!(shown(&stores, 1), Ok(true));
+    }
+
+    /// One function of an optimized file can have all its variables in its frame.
+    #[test]
+    fn no_variable_of_an_optimized_file_is_shown() {
+        let function = |file: &str, place: &[u8], has_other_signature| DebugFunction {
+            name: "f".to_string(),
+            decl_file: Some(file.to_string()),
+            decl_line: 1,
+            return_type: None,
+            // DW_OP_reg2, the stack pointer
+            frame_base_expr: vec![0x52],
+            ranges: vec![],
+            variables: vec![DebugVariable {
+                name: "a".to_string(),
+                is_parameter: false,
+                decl_line: 1,
+                ty: DebugType::Bool,
+                location_expr: place.to_vec(),
+                scope_ranges: vec![],
+            }],
+            has_other_signature,
+        };
+        let in_frame = &[0x91, 8][..];
+        let info = ElfDebugInfo::from_metadata(LinkedDebugMetadata {
+            functions: vec![
+                function("plain.rs", in_frame, false),
+                // DW_OP_deref
+                function("plain.rs", &[0x91, 6, 6, 6], false),
+                function("optimized.rs", in_frame, false),
+                // A list of places, for which the linker gives none.
+                function("optimized.rs", &[], false),
+                function("marked.rs", in_frame, true),
+            ],
+            pc_to_source: vec![(0, 0, 0)],
+            lines: vec![],
+        })
+        .unwrap();
+        let mut instance = crate::arguments::tests::instance();
+        let sp = instance.reg(Reg::SP) as u32;
+        let mut stores = Stores::default();
+        stores.store(sp + 8, 1, sp, None);
+        let shown = [0, 2, 3, 4]
+            .map(|index| &info.functions[index])
+            .map(|func| {
+                let value = info.read_variable_bytes(func, 0, &mut instance, 0, &stores, 0);
+                value.map(|bytes| bytes.is_some())
+            });
+        let optimized = Err(OPTIMIZED);
+        assert_eq!(shown, [Ok(true), optimized, optimized, optimized]);
+    }
+
+    /// The places of variables that an unoptimized closure uses from outside. The
+    /// second of two that it has the addresses of is at 91 04 06 23 04 06.
+    #[test]
+    fn a_place_that_pointers_lead_to_from_the_frame_is_not_optimized() {
+        for place in [
+            &[0x91, 0x04][..],
+            // DW_OP_deref
+            &[0x91, 0x04, 0x06],
+            &[0x91, 0x04, 0x06, 0x06],
+            // DW_OP_plus_uconst
+            &[0x91, 0x04, 0x23, 0x04],
+            &[0x91, 0x04, 0x06, 0x23, 0x04],
+            &[0x91, 0x04, 0x06, 0x23, 0x04, 0x06],
+            &[0x91, 0x04, 0x06, 0x23, 0xa0, 0x01, 0x06],
+            &[0x72, 0x04, 0x06, 0x23, 0x04, 0x06, 0x06, 0x23, 0x08, 0x06],
+        ] {
+            assert!(is_led_to_by_frame(place), "{place:x?}");
+        }
+        for place in [
+            &[][..],
+            &[0x91],
+            &[0x06],
+            // DW_OP_reg10 and DW_OP_breg10
+            &[0x5a],
+            &[0x7a, 0x04, 0x06],
+            // DW_OP_stack_value: the variable is the sum.
+            &[0x91, 0x08, 0x9f],
+            &[0x91, 0x04, 0x06, 0x23, 0x04, 0x9f],
+            // DW_OP_plus, DW_OP_piece, and a distance without its end
+            &[0x91, 0x04, 0x06, 0x22],
+            &[0x91, 0x04, 0x93, 0x04],
+            &[0x91, 0x04, 0x06, 0x23],
+            &[0x91, 0x04, 0x06, 0x23, 0x84],
+        ] {
+            assert!(!is_led_to_by_frame(place), "{place:x?}");
+        }
     }
 
     #[test]

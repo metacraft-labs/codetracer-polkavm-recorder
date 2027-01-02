@@ -11,6 +11,8 @@ pub mod host_functions;
 pub mod ink_testing;
 pub mod recorder;
 pub mod replay;
+mod rounds;
 pub mod solidity;
 pub mod source_map;
+mod stores;
 pub mod tracer;

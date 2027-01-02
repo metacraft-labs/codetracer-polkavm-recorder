@@ -2788,6 +2788,39 @@ fn collect_unit_types<R: gimli::Reader>(
     visit_types(dwarf, unit, root, map);
 }
 
+/// The ranges of a function or a block, as section, start and end. Of a list of
+/// ranges `parse_ranges` takes the first one, and only if it has a relocation;
+/// here are all, at the addresses the ELF is linked to.
+fn all_ranges<R: gimli::Reader>(
+    parser: &AttributeParser<ReaderWrapper<R>>,
+    dwarf: &gimli::Dwarf<ReaderWrapper<R>>,
+    unit: &Unit<ReaderWrapper<R>>,
+    sections: &Sections,
+    relocations: &BTreeMap<SectionTarget, RelocationKind>,
+    section_map: &RangeMap<SectionIndex>,
+) -> Vec<(u32, u64, u64)> {
+    let mut out = Vec::new();
+    if let Some(list) = parser.ranges_offset {
+        let Ok(mut ranges) = dwarf.ranges(&unit.raw_unit, list) else {
+            return out;
+        };
+        while let Ok(Some(range)) = ranges.next() {
+            if let Some((section, &index)) = section_map.get(range.begin) {
+                if range.begin < range.end {
+                    out.push((index.raw() as u32, range.begin - section.start, range.end - section.start));
+                }
+            }
+        }
+        return out;
+    }
+    let _ = parser.for_each_range(sections, relocations, Some(section_map), unit, |source| {
+        if !source.offset_range.is_empty() {
+            out.push((source.section_index.raw() as u32, source.offset_range.start, source.offset_range.end));
+        }
+    });
+    out
+}
+
 fn extract_debug_functions<R: gimli::Reader>(
     dwarf: &gimli::Dwarf<ReaderWrapper<R>>,
     units: &[Unit<ReaderWrapper<R>>],
@@ -2868,20 +2901,14 @@ fn extract_debug_functions<R: gimli::Reader>(
                             let _ = parser.try_match_attribute(sections, relocations, dwarf, unit, pair.0, pair.1);
                         }
                     }
-                    let mut block_ranges = Vec::new();
-                    let _ = parser.for_each_range(sections, relocations, Some(section_map), unit, |source| {
-                        if !source.offset_range.is_empty() {
-                            block_ranges.push((
-                                source.section_index.raw() as u32,
-                                source.offset_range.start,
-                                source.offset_range.end,
-                            ));
-                        }
-                    });
-                    let next_ranges = if block_ranges.is_empty() {
-                        scope_ranges.to_vec()
-                    } else {
+                    let block_ranges = all_ranges(&parser, dwarf, unit, sections, relocations, section_map);
+                    let next_ranges = if !block_ranges.is_empty() {
                         block_ranges
+                    } else if parser.ranges_offset.is_some() || parser.low_pc_address.is_some() {
+                        // The block has no code in this program, so no instruction is in it.
+                        vec![(u32::MAX, 0, 0)]
+                    } else {
+                        scope_ranges.to_vec()
                     };
                     let mut children = node.children();
                     while let Ok(Some(child)) = children.next() {
@@ -2918,16 +2945,7 @@ fn extract_debug_functions<R: gimli::Reader>(
                         let _ = parser.try_match_attribute(sections, relocations, dwarf, unit, pair.0, pair.1);
                     }
                 }
-                let mut ranges = Vec::new();
-                let _ = parser.for_each_range(sections, relocations, Some(section_map), unit, |source| {
-                    if !source.offset_range.is_empty() {
-                        ranges.push((
-                            source.section_index.raw() as u32,
-                            source.offset_range.start,
-                            source.offset_range.end,
-                        ));
-                    }
-                });
+                let ranges = all_ranges(&parser, dwarf, unit, sections, relocations, section_map);
                 if !ranges.is_empty() {
                     let name = entry
                         .attr_value(gimli::DW_AT_name)

@@ -14,6 +14,7 @@ use polkavm::{
     Config, Engine, GasMeteringKind, InterruptKind, Module, ModuleConfig, ProgramBlob, Reg,
 };
 use polkavm_common::program::Instruction;
+use polkavm_linker::DebugVariable;
 
 /// Name of the environment variable that opts the recorder into gas
 /// metering with a caller-supplied budget.  When set to a positive
@@ -57,13 +58,15 @@ pub fn set_thread_local_gas_limit(limit: Option<i64>) {
 // canonical multi-stream container.
 const CTFS_FORMAT: TraceEventsFileFormat = TraceEventsFileFormat::Ctfs;
 
-use crate::arguments::read_arguments;
+use crate::arguments::{Reason, read_arguments};
 use crate::code_layout;
 use crate::dwarf_variables::DwarfVariableInfo;
-use crate::elf_debug::{ElfDebugInfo, decode_value, not_available};
+use crate::elf_debug::{ElfDebugInfo, NO_KIND, decode_value, not_available};
 use crate::host_functions::{self, HostFunctionHandler, NoOpHostFunctionHandler};
+use crate::rounds::Rounds;
 use crate::solidity;
 use crate::source_map::SourceMapper;
+use crate::stores::Stores;
 
 /// The instructions at the source position a function starts with: those
 /// before its first statement.
@@ -291,6 +294,38 @@ fn unfused_call_returns(instruction_at_pc: &BTreeMap<u32, Instruction>) -> HashS
             }
         })
         .collect()
+}
+
+/// Where a jump can lead: the places where a loop can begin.
+fn jump_targets(
+    instruction_at_pc: &BTreeMap<u32, Instruction>,
+    jump_table: &[u32],
+) -> HashSet<u32> {
+    use Instruction as I;
+    let direct = instruction_at_pc
+        .values()
+        .filter_map(|instruction| match *instruction {
+            I::jump(target)
+            | I::load_imm_and_jump(_, _, target)
+            | I::branch_eq(_, _, target)
+            | I::branch_not_eq(_, _, target)
+            | I::branch_less_unsigned(_, _, target)
+            | I::branch_less_signed(_, _, target)
+            | I::branch_greater_or_equal_unsigned(_, _, target)
+            | I::branch_greater_or_equal_signed(_, _, target)
+            | I::branch_eq_imm(_, _, target)
+            | I::branch_not_eq_imm(_, _, target)
+            | I::branch_less_unsigned_imm(_, _, target)
+            | I::branch_less_signed_imm(_, _, target)
+            | I::branch_less_or_equal_unsigned_imm(_, _, target)
+            | I::branch_less_or_equal_signed_imm(_, _, target)
+            | I::branch_greater_unsigned_imm(_, _, target)
+            | I::branch_greater_signed_imm(_, _, target)
+            | I::branch_greater_or_equal_unsigned_imm(_, _, target)
+            | I::branch_greater_or_equal_signed_imm(_, _, target) => Some(target),
+            _ => None,
+        });
+    direct.chain(jump_table.iter().copied()).collect()
 }
 
 /// A step whose instruction has been reported but may not have run.
@@ -740,13 +775,14 @@ impl PolkaVmTracer {
         blob_path: &Path,
         registered_paths: &mut LineTables,
     ) -> Result<()> {
-        struct ActiveFrame {
+        struct ActiveFrame<'a> {
             func_idx: Option<usize>,
             entry_sp: u64,
             frame_allocated: bool,
             entered_body: bool,
             emitted_call: bool,
-            last_values: HashMap<String, Vec<u8>>,
+            last_values: HashMap<String, Result<Vec<u8>, Reason>>,
+            rounds: Rounds<'a>,
             last_line: Option<(PathBuf, u32, Option<u32>)>,
         }
 
@@ -766,48 +802,78 @@ impl PolkaVmTracer {
         };
 
         // Helper to emit changed/newly-visible DWARF locals for the top user frame.
-        let flush_frame_locals =
-            |writer: &mut dyn TraceWriter,
-             type_cache: &mut HashMap<String, codetracer_trace_types::TypeId>,
-             frame: &mut ActiveFrame,
-             instance: &mut polkavm::RawInstance,
-             sec: u32,
-             off: u64,
-             line: u32,
-             inclusive: bool,
-             force_all: bool| {
-                let Some(fidx) = frame.func_idx else { return };
-                if !frame.emitted_call || !frame.entered_body {
-                    return;
+        let flush_frame_locals = |writer: &mut dyn TraceWriter,
+                                  type_cache: &mut HashMap<
+            String,
+            codetracer_trace_types::TypeId,
+        >,
+                                  frame: &mut ActiveFrame,
+                                  instance: &mut polkavm::RawInstance,
+                                  sec: u32,
+                                  off: u64,
+                                  line: u32,
+                                  inclusive: bool,
+                                  force_all: bool,
+                                  stores: &Stores| {
+            let Some(fidx) = frame.func_idx else { return };
+            if !frame.emitted_call || !frame.entered_body {
+                return;
+            }
+            // Once the epilogue restores SP back to entry_sp, stack locals are invalid.
+            if frame.frame_allocated && instance.reg(Reg::SP) == frame.entry_sp {
+                return;
+            }
+            let func = &debug.functions[fidx];
+            let is_in_scope =
+                |var: &DebugVariable| ElfDebugInfo::is_var_in_scope(var, sec, off, line, inclusive);
+            for (index, var) in func.variables.iter().enumerate() {
+                if !is_in_scope(var) {
+                    continue;
                 }
-                // Once the epilogue restores SP back to entry_sp, stack locals are invalid.
-                if frame.frame_allocated && instance.reg(Reg::SP) == frame.entry_sp {
-                    return;
+                // Another one with its name hides it. An inner block's
+                // variables come after the outer one's.
+                let mut later = func.variables[index + 1..].iter();
+                if later.any(|other| other.name == var.name && is_in_scope(other)) {
+                    continue;
                 }
-                let func = &debug.functions[fidx];
-                for var in &func.variables {
-                    if !ElfDebugInfo::is_var_in_scope(var, sec, off, line, inclusive) {
-                        continue;
-                    }
-                    let Some(bytes) =
-                        ElfDebugInfo::read_variable_bytes(func, var, instance, frame.entry_sp)
-                    else {
-                        continue;
-                    };
-                    let changed = force_all
-                        || frame
-                            .last_values
-                            .get(&var.name)
-                            .is_none_or(|prev| prev != &bytes);
-                    if !changed {
-                        continue;
-                    }
-                    if let Some(val) = decode_value(&var.ty, &bytes, writer, type_cache) {
-                        TraceWriter::register_variable_with_full_value(writer, &var.name, val);
-                        frame.last_values.insert(var.name.clone(), bytes);
-                    }
+                let since = frame.rounds.since(index);
+                let bytes =
+                    debug.read_variable_bytes(func, index, instance, frame.entry_sp, stores, since);
+                // The function's first step is where it stores its
+                // parameters. They are read when it is over. And at a line's
+                // end a value it has shown isn't taken back: the next round of
+                // a loop may have begun.
+                let waits = if force_all {
+                    frame.last_values.is_empty()
+                } else {
+                    frame.last_values.contains_key(&var.name)
+                };
+                if bytes.is_err() && waits {
+                    continue;
                 }
-            };
+                let Some(bytes) = bytes.transpose() else {
+                    continue;
+                };
+                let changed = force_all
+                    || frame
+                        .last_values
+                        .get(&var.name)
+                        .is_none_or(|prev| prev != &bytes);
+                if !changed {
+                    continue;
+                }
+                let val = match &bytes {
+                    Ok(bytes) => decode_value(&var.ty, bytes, writer, type_cache),
+                    Err(reason) => Some(not_available(reason, writer, type_cache)),
+                };
+                let val = val.unwrap_or_else(|| not_available(NO_KIND, writer, type_cache));
+                TraceWriter::register_variable_with_full_value(writer, &var.name, val);
+                frame.last_values.insert(var.name.clone(), bytes);
+            }
+        };
+
+        let mut stores = Stores::default();
+        let jump_targets = jump_targets(instruction_at_pc, &jump_table);
 
         // Initialise entry frame.
         let entry_func_idx = debug.function_at_pc(entry_point.0);
@@ -835,6 +901,7 @@ impl PolkaVmTracer {
             entered_body: false,
             emitted_call: entry_is_user,
             last_values: HashMap::new(),
+            rounds: Rounds::default(),
             last_line: None,
         });
 
@@ -861,6 +928,7 @@ impl PolkaVmTracer {
                 let elf_loc = debug.source_at_pc(step.pc.0);
                 match transition {
                     FrameTransition::Call { pc: target, .. } => {
+                        stores.enter(instance.reg(Reg::SP) as u32);
                         // Flush any locals updated right before the call.
                         if let (Some(frame), Some((sec, off))) = (frames.last_mut(), elf_loc)
                             && let Some((_, pl, _)) = frame.last_line.as_ref()
@@ -876,6 +944,7 @@ impl PolkaVmTracer {
                                 pl,
                                 true,
                                 false,
+                                &stores,
                             );
                         }
 
@@ -928,6 +997,7 @@ impl PolkaVmTracer {
                             entered_body: false,
                             emitted_call: callee_is_user,
                             last_values: HashMap::new(),
+                            rounds: Rounds::default(),
                             last_line: None,
                         });
                     }
@@ -950,6 +1020,7 @@ impl PolkaVmTracer {
                                         pl,
                                         true,
                                         false,
+                                        &stores,
                                     );
                                 }
                                 let ret_val = popped
@@ -1020,9 +1091,33 @@ impl PolkaVmTracer {
                                 entered_body: false,
                                 emitted_call: true,
                                 last_values: HashMap::new(),
+                                rounds: Rounds::default(),
                                 last_line: None,
                             });
                         }
+                    }
+
+                    // Follow the rounds of the function's loops.
+                    if let Some(source) = elf_loc
+                        && let Some(frame) = frames.last_mut()
+                        && frame.emitted_call
+                        && let Some(fidx) = frame.func_idx
+                        && pc_func_idx == Some(fidx)
+                    {
+                        let func = &debug.functions[fidx];
+                        let (sp, number) = (frame.entry_sp, func.variables.len());
+                        frame.rounds.step(
+                            (pc.0, source_loc),
+                            stores.now(),
+                            number,
+                            jump_targets.contains(&pc.0),
+                            |index| ElfDebugInfo::is_in_block(&func.variables[index], source),
+                            |index, since| {
+                                debug
+                                    .stored_place(func, index, instance, sp, &stores, since)
+                                    .is_ok()
+                            },
+                        );
                     }
 
                     // Emit step and local variables when executing user source code.
@@ -1070,6 +1165,7 @@ impl PolkaVmTracer {
                                         pl,
                                         true,
                                         false,
+                                        &stores,
                                     );
                                 }
                                 ensure_path_with_line_lengths(
@@ -1097,9 +1193,14 @@ impl PolkaVmTracer {
                                     line,
                                     false,
                                     true,
+                                    &stores,
                                 );
                             }
                         }
+                    }
+
+                    if let Some(instruction) = instruction_at_pc.get(&pc.0) {
+                        stores.follow(instruction, pc.0, instance);
                     }
 
                     // Hold this step's frame change until the next interrupt

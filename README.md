@@ -50,8 +50,22 @@ with polkavm-linker 0.38.0 and its debug info.
   bytes, or a struct around one that fits into a register: a tuple, a slice, an
   `Option`, a `char` or an `f32`, for example, is not available. That an optimized function no
   longer returns a value nobody uses is known from the compiler's mark only.
-* **Variables** of an ELF's functions show what their place holds. Before the
-  program stores a variable for the first time, that is an older value.
+* **Variables** of an ELF's functions are shown once the program has stored them
+  completely. Until then they are `not available`, and so is one of more than
+  256 bytes or of a type the recorder doesn't read. A variable declared in a loop
+  is a new one in each round. One that isn't stored completely when the loop is
+  entered counts as declared in it. An `enum` counts as stored only when all its
+  bytes are, so a `None` can stay `not available`. The reason says what the
+  program has stored. What a host function writes isn't followed. In a function
+  with only one step, a closure on one line for example, a variable stored after
+  that step begins can be left out.
+  In a source file with a function that looks optimized none is shown: the file's
+  loops can lack what tells one round from the next. An optimized file in which
+  no function looks like that counts as not optimized. Then a value of an earlier
+  round can be shown as the present one.
+* **Functions of other crates** aren't recorded, unless all debug information
+  stands in one `.debug_info` section of the ELF. Each crate has one of its own,
+  and only the first is read.
 * **Source files** have the paths the ELF was built with.
 * **Old 64-bit blobs**, linked by polkavm-linker before 0.38 for its newest
   instruction set, are refused: their code has another layout. Link the

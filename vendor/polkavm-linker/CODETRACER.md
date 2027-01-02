@@ -23,6 +23,10 @@ and for each instruction of the program the place in the ELF it came from.
 * A type is found in every unit of the debug info, not only in the one that
   names it: with link-time optimization (`lto = "fat"`) they are different. A
   type that can't be read is an unknown one, and never "no type".
+* A function or a block can have a list of address ranges. The published linker
+  takes the first one, if it has a relocation. `all_ranges` takes them all, for
+  the recorder's information only.
+* `DebugLine::is_inlined` is true only for a line of an inlined call.
 * `LinkedDebugMetadata::lines` is a line table of its own. The published
   linker leaves out a function whose `DW_AT_low_pc` has no relocation, as in
   an ELF that keeps none against `.debug_info`. Here such a function is found

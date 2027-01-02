@@ -11328,7 +11328,9 @@ fn metadata_for_recorder(
                 path: location.path().to_string(),
                 line,
                 column: location.column().filter(|column| *column != 0),
-                is_inlined: source_stack.as_slice().len() > 1 || innermost.is_some_and(|locations| locations.len() > 1),
+                // The first location is always the one of the function itself.
+                is_inlined: source_stack.as_slice().len() > 1
+                    || innermost.is_some_and(|locations| locations.iter().any(|location| location.kind == FrameKind::Call)),
             });
         }
     }

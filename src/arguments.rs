@@ -235,17 +235,17 @@ pub fn read_arguments(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use polkavm::{BackendKind, Config, Engine, Module, ModuleConfig};
     use polkavm_common::program::{InstructionSetKind, asm};
     use polkavm_common::writer::ProgramBlobBuilder;
     use polkavm_linker::{DebugType, DebugVariable};
 
-    /// The one parameter of a function, `size` bytes at 8 above the stack
-    /// pointer. The caller's stack pointer is 32 higher, A0 and A1 hold
-    /// 0x0102030405060708 and 0x1112131415161718.
-    fn argument(size: u8, place: &[u8], prologue: &[Instruction]) -> Result<Vec<u8>, Reason> {
+    /// A program before its first instruction. A0 and A1 hold
+    /// 0x0102030405060708 and 0x1112131415161718, and the stack pointer is 64
+    /// below the top, at a 9.
+    pub(crate) fn instance() -> RawInstance {
         let mut builder = ProgramBlobBuilder::new(InstructionSetKind::ReviveV1);
         builder.set_stack_size(4096);
         builder.add_export_by_basic_block(0, b"main");
@@ -263,7 +263,13 @@ mod tests {
         instance
             .write_memory(top - 64, &[9, 0, 0, 0, 0, 0, 0, 0])
             .unwrap();
+        instance
+    }
 
+    /// The one parameter of a function, `size` bytes at 8 above the stack
+    /// pointer. The caller's stack pointer is 32 higher.
+    fn argument(size: u8, place: &[u8], prologue: &[Instruction]) -> Result<Vec<u8>, Reason> {
+        let mut instance = instance();
         let func = DebugFunction {
             name: "f".to_string(),
             decl_file: None,
