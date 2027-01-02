@@ -65,9 +65,10 @@
           # nixpkgs' rustc has no rust-src in its sysroot, and cargo reads
           # the library from here instead.
           __CARGO_TESTS_ONLY_SRC_ROOT = "${pkgs.rustPlatform.rustLibSrc}";
-          # The PolkaVM target links with `rust-lld`, which nixpkgs' rustc
+          # The PolkaVM targets link with `rust-lld`, which nixpkgs' rustc
           # does not ship; `ld.lld` is the same linker.
           CARGO_TARGET_RISCV32EMAC_UNKNOWN_NONE_POLKAVM_LINKER = "ld.lld";
+          CARGO_TARGET_RISCV64EMAC_UNKNOWN_NONE_POLKAVM_LINKER = "ld.lld";
 
           shellHook = ''
             _polkavm_real_cargo_home="''${CARGO_HOME:-$HOME/.cargo}"
