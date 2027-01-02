@@ -65,7 +65,7 @@ fn build_ecalli_program_blob(ecalli_index: u32) -> Vec<u8> {
             // recorder's call-arg staging has non-trivial values.
             asm::load_imm(A0, 0xCAFE),
             asm::load_imm(A1, 16),
-            asm::ecalli(ecalli_index),
+            asm::ecalli(ecalli_index as i32),
             asm::load_imm(A0, 0),
             asm::ret(),
         ],

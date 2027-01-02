@@ -16,9 +16,9 @@ codetracer_trace_types = { path = "../codetracer-trace-format/codetracer_trace_t
 codetracer_trace_writer_nim = { path = "../codetracer-trace-format/codetracer_trace_writer_nim" }
 
 # PolkaVM
-polkavm = "0.32"
-polkavm-common = "0.32"
-polkavm-linker = "0.32"
+polkavm = "=0.38.0"
+polkavm-common = "=0.38.0"
+polkavm-linker = "=0.38.0"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -37,11 +37,8 @@ blake2 = "0.10"
 codetracer_trace_reader = { path = "../codetracer-trace-format/codetracer_trace_reader" }
 tempfile = "3"
 
-# polkavm-linker 0.32.0 with one fix (vendor/polkavm-linker/src/dwarf.rs,
-# `extract_lines`): each line-table row is filed at its own address. Upstream
-# files every row of a function at the function's first instruction when the
-# line program advances by special opcodes, so a blob linked from a Rust guest
-# carried no file, line or column for any instruction. Drop this once a
-# polkavm-linker release carries the fix.
+# polkavm-linker 0.38.0 as published, plus the debug info a recorder needs
+# beside the linked program. The program it makes is the published linker's.
+# What is ours and why: vendor/polkavm-linker/CODETRACER.md.
 [patch.crates-io]
 polkavm-linker = { path = "vendor/polkavm-linker" }

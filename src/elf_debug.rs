@@ -15,15 +15,20 @@ use codetracer_trace_types::{
 };
 use codetracer_trace_writer_nim::trace_writer::TraceWriter;
 use polkavm::Reg;
-use polkavm_linker::{DebugFunction, DebugType, DebugVariable, LinkedDebugMetadata};
+use polkavm_linker::{DebugFunction, DebugLine, DebugType, DebugVariable, LinkedDebugMetadata};
 
+use crate::arguments::{NO_SIZE, Reason};
 use crate::source_map::debug_info_path;
+
+const NO_KIND: Reason = "the recorder doesn't read values of its type";
 
 /// Indexed DWARF debug info for an ELF-backed PolkaVM program.
 pub struct ElfDebugInfo {
     pub functions: Vec<DebugFunction>,
     /// Map from PolkaVM ProgramCounter -> (ELF section index, offset within section).
     pub pc_to_source: HashMap<u32, (u32, u64)>,
+    /// The source position of each instruction that has one.
+    pub lines: Vec<DebugLine>,
 }
 
 impl ElfDebugInfo {
@@ -39,6 +44,7 @@ impl ElfDebugInfo {
         Some(Self {
             functions: meta.functions,
             pc_to_source,
+            lines: meta.lines,
         })
     }
 
@@ -104,7 +110,7 @@ impl ElfDebugInfo {
         if size == 0 || size > 256 {
             return None;
         }
-        let frame_base = eval_frame_base(&func.frame_base_expr, instance, cfa).unwrap_or(cfa);
+        let frame_base = eval_frame_base(&func.frame_base_expr, instance, cfa);
         let loc = eval_location(&var.location_expr, instance, frame_base, cfa)?;
         match loc {
             EvalLoc::Register(reg_num) => {
@@ -123,8 +129,9 @@ impl ElfDebugInfo {
         }
     }
 
-    /// Decode a scalar return value from `Reg::A0` (and `Reg::A1` for 64-bit)
-    /// using `func.return_type`.
+    /// What a function returns, as it does so: a scalar, from `Reg::A0` (and
+    /// `Reg::A1` for 64 bits in a 32-bit program), or a struct around one.
+    /// `None` for nothing.
     pub fn decode_return_value(
         &self,
         func_idx: usize,
@@ -132,53 +139,177 @@ impl ElfDebugInfo {
         writer: &mut dyn TraceWriter,
         type_cache: &mut HashMap<String, TypeId>,
     ) -> Option<ValueRecord> {
-        let ret_ty = self.functions.get(func_idx)?.return_type.as_ref()?;
-        let size = type_byte_size(ret_ty) as usize;
-        if size == 0 || size > 8 {
+        let func = self.functions.get(func_idx)?;
+        let ty = func.return_type.as_ref()?;
+        if has_no_bytes(ty) {
             return None;
         }
-        let a0 = instance.reg(Reg::A0);
-        let a1 = instance.reg(Reg::A1);
-        let mut bytes = [0u8; 8];
-        bytes[0..4].copy_from_slice(&(a0 as u32).to_le_bytes());
-        bytes[4..8].copy_from_slice(&(a1 as u32).to_le_bytes());
-        decode_value(ret_ty, &bytes[..size], writer, type_cache)
+        let size = type_byte_size(ty) as usize;
+        let refusal = if size == 0 {
+            Some(NO_SIZE)
+        } else if matches!(ty, DebugType::Opaque { .. }) {
+            Some(NO_KIND)
+        } else if !is_one_scalar(ty) {
+            Some("it isn't one scalar, and the debug info doesn't say how others are returned")
+        } else if matches!(ty, DebugType::Struct { .. }) && size > register_bytes(instance) {
+            Some("a struct larger than a register can be returned in memory")
+        } else if size > 8 {
+            Some("it is larger than 8 bytes")
+        } else if !self.returns_as_declared(func) {
+            Some("the compiler may have changed what the function returns")
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            return Some(not_available(reason, writer, type_cache));
+        }
+        let (a0, a1) = (instance.reg(Reg::A0), instance.reg(Reg::A1));
+        let bytes = if instance.is_64_bit() {
+            a0
+        } else {
+            a0 & 0xffff_ffff | a1 << 32
+        };
+        let value = decode_value(ty, &bytes.to_le_bytes()[..size], writer, type_cache);
+        Some(value.unwrap_or_else(|| not_available(NO_KIND, writer, type_cache)))
+    }
+
+    /// Whether a function returns what its source says. A compiler that
+    /// optimizes can leave out a value nobody uses, and not every version
+    /// marks the function then. So a function counts only if it looks like one
+    /// that wasn't optimized: each of its small variables has one place in its
+    /// frame. A function without any is judged by the others in its file.
+    ///
+    /// An optimized function can look like that too. If the compiler left out
+    /// what it returns, only the compiler's own mark (`DW_CC_nocall`) says so,
+    /// and with a compiler that doesn't set it a wrong value would be shown.
+    fn returns_as_declared(&self, func: &DebugFunction) -> bool {
+        let in_frame = |func: &DebugFunction| {
+            // A large one that is passed has no such place in any program.
+            let small = func
+                .variables
+                .iter()
+                .filter(|variable| (1..=8).contains(&type_byte_size(&variable.ty)));
+            let places: Vec<bool> = small
+                .map(|variable| is_in_frame(&variable.location_expr))
+                .collect();
+            (!places.is_empty()).then(|| places.iter().all(|is_in_frame| *is_in_frame))
+        };
+        if func.has_other_signature {
+            return false;
+        }
+        in_frame(func).unwrap_or_else(|| {
+            self.functions
+                .iter()
+                .filter(|other| other.decl_file == func.decl_file)
+                .all(|other| !other.has_other_signature && in_frame(other) != Some(false))
+        })
+    }
+}
+
+/// Whether a variable's place is at a fixed distance from its function's
+/// frame base, stack pointer or frame pointer: `DW_OP_fbreg`, `DW_OP_breg2` or
+/// `DW_OP_breg8` with its distance, and nothing else. With another operation
+/// behind it, it can be a value that is worked out.
+fn is_in_frame(place: &[u8]) -> bool {
+    let [0x91 | 0x72 | 0x78, distance @ ..] = place else {
+        return false;
+    };
+    // One number: each of its bytes but the last has the highest bit.
+    let ends = |byte: &u8| byte & 0x80 == 0;
+    distance.iter().position(ends) == distance.len().checked_sub(1) && !distance.is_empty()
+}
+
+/// Whether a type is known to have no bytes.
+fn has_no_bytes(ty: &DebugType) -> bool {
+    match ty {
+        DebugType::UnsignedInt { size, .. } | DebugType::SignedInt { size, .. } => *size == 0,
+        DebugType::Struct { size, .. } => *size == 0,
+        DebugType::Array { element, count, .. } => *count == Some(0) || has_no_bytes(element),
+        DebugType::Bool | DebugType::Pointer { .. } | DebugType::Opaque { .. } => false,
+    }
+}
+
+fn register_bytes(instance: &polkavm::RawInstance) -> usize {
+    if instance.is_64_bit() { 8 } else { 4 }
+}
+
+/// Whether a value is one scalar, or a struct around one. Rust's own functions
+/// and `extern "C"` ones return such a value in the same registers, unless it
+/// is a struct larger than a register: a packed one is returned in memory by
+/// Rust's own functions, and its alignment isn't read here. They also differ
+/// for a struct of two, a tuple, a slice, an array or an enum with a value in
+/// it, and the debug info doesn't say which kind a function is.
+fn is_one_scalar(ty: &DebugType) -> bool {
+    match ty {
+        DebugType::UnsignedInt { .. }
+        | DebugType::SignedInt { .. }
+        | DebugType::Bool
+        | DebugType::Pointer { .. } => true,
+        // An enum's variants aren't read: it has no field here.
+        DebugType::Struct { size, fields, .. } => {
+            let mut parts = fields.iter().filter(|(_, _, ty)| !has_no_bytes(ty));
+            match (parts.next(), parts.next()) {
+                (Some((_, 0, ty)), None) => type_byte_size(ty) == *size && is_one_scalar(ty),
+                _ => false,
+            }
+        }
+        DebugType::Array { .. } | DebugType::Opaque { .. } => false,
+    }
+}
+
+/// The registers and the memory a place in the debug info is about.
+pub(crate) trait Machine {
+    fn is_64_bit(&self) -> bool;
+    /// `None` when the value isn't known.
+    fn register(&self, register: Reg) -> Option<u64>;
+    fn read(&mut self, address: u32, length: u32) -> Option<Vec<u8>>;
+}
+
+impl Machine for polkavm::RawInstance {
+    fn is_64_bit(&self) -> bool {
+        polkavm::RawInstance::is_64_bit(self)
+    }
+
+    fn register(&self, register: Reg) -> Option<u64> {
+        Some(self.reg(register))
+    }
+
+    fn read(&mut self, address: u32, length: u32) -> Option<Vec<u8>> {
+        self.read_memory(address, length).ok()
     }
 }
 
 /// RISC-V DWARF register number -> PolkaVM `Reg`.
-fn read_riscv_reg(instance: &polkavm::RawInstance, dwarf_reg: u16) -> Option<u64> {
-    match dwarf_reg {
-        0 => Some(0), // x0 / zero
-        1 => Some(instance.reg(Reg::RA)),
-        2 => Some(instance.reg(Reg::SP)),
-        5 => Some(instance.reg(Reg::T0)),
-        6 => Some(instance.reg(Reg::T1)),
-        7 => Some(instance.reg(Reg::T2)),
-        8 => Some(instance.reg(Reg::S0)),
-        9 => Some(instance.reg(Reg::S1)),
-        10 => Some(instance.reg(Reg::A0)),
-        11 => Some(instance.reg(Reg::A1)),
-        12 => Some(instance.reg(Reg::A2)),
-        13 => Some(instance.reg(Reg::A3)),
-        14 => Some(instance.reg(Reg::A4)),
-        15 => Some(instance.reg(Reg::A5)),
-        _ => None,
-    }
+fn read_riscv_reg(machine: &impl Machine, dwarf_reg: u16) -> Option<u64> {
+    let register = match dwarf_reg {
+        0 => return Some(0), // x0 / zero
+        1 => Reg::RA,
+        2 => Reg::SP,
+        5 => Reg::T0,
+        6 => Reg::T1,
+        7 => Reg::T2,
+        8 => Reg::S0,
+        9 => Reg::S1,
+        10 => Reg::A0,
+        11 => Reg::A1,
+        12 => Reg::A2,
+        13 => Reg::A3,
+        14 => Reg::A4,
+        15 => Reg::A5,
+        _ => return None,
+    };
+    machine.register(register)
 }
 
-enum EvalLoc {
+pub(crate) enum EvalLoc {
     Register(u16),
     Address(u64),
     Value(u64),
 }
 
-fn eval_frame_base(expr: &[u8], instance: &mut polkavm::RawInstance, cfa: u64) -> Option<u64> {
-    if expr.is_empty() {
-        return Some(cfa);
-    }
-    match eval_location(expr, instance, cfa, cfa)? {
-        EvalLoc::Register(r) => read_riscv_reg(instance, r),
+pub(crate) fn eval_frame_base(expr: &[u8], machine: &mut impl Machine, cfa: u64) -> Option<u64> {
+    match eval_location(expr, machine, None, cfa)? {
+        EvalLoc::Register(r) => read_riscv_reg(machine, r),
         EvalLoc::Address(a) | EvalLoc::Value(a) => Some(a),
     }
 }
@@ -223,10 +354,10 @@ fn read_sleb128(bytes: &[u8], pos: &mut usize) -> Option<i64> {
     Some(result)
 }
 
-fn eval_location(
+pub(crate) fn eval_location(
     expr: &[u8],
-    instance: &mut polkavm::RawInstance,
-    frame_base: u64,
+    machine: &mut impl Machine,
+    frame_base: Option<u64>,
     cfa: u64,
 ) -> Option<EvalLoc> {
     if expr.is_empty() {
@@ -254,13 +385,13 @@ fn eval_location(
             0x70..=0x8f => {
                 let r = (op - 0x70) as u16;
                 let off = read_sleb128(expr, &mut pos)?;
-                let base = read_riscv_reg(instance, r)?;
+                let base = read_riscv_reg(machine, r)?;
                 stack.push(base.wrapping_add_signed(off));
             }
             // DW_OP_fbreg
             0x91 => {
                 let off = read_sleb128(expr, &mut pos)?;
-                stack.push(frame_base.wrapping_add_signed(off));
+                stack.push(frame_base?.wrapping_add_signed(off));
             }
             // DW_OP_call_frame_cfa
             0x9c => {
@@ -317,9 +448,10 @@ fn eval_location(
             // DW_OP_deref
             0x06 => {
                 let addr = u32::try_from(stack.pop()?).ok()?;
-                let mem = instance.read_memory(addr, 4).ok()?;
-                let val = u32::from_le_bytes(mem.try_into().ok()?) as u64;
-                stack.push(val);
+                let length = if machine.is_64_bit() { 8 } else { 4 };
+                let bytes = machine.read(addr, length)?;
+                let word = |word, byte: &u8| word << 8 | u64::from(*byte);
+                stack.push(bytes.iter().rev().fold(0, word));
             }
             // DW_OP_stack_value
             0x9f => {
@@ -340,13 +472,27 @@ fn eval_location(
     }
 }
 
+/// A record that says why there is no value.
+pub(crate) fn not_available(
+    reason: &str,
+    writer: &mut dyn TraceWriter,
+    cache: &mut HashMap<String, TypeId>,
+) -> ValueRecord {
+    ValueRecord::Raw {
+        r: format!("not available: {reason}"),
+        type_id: ensure_scalar_type(writer, cache, TypeKind::Raw, "not available"),
+    }
+}
+
 pub fn type_byte_size(ty: &DebugType) -> u32 {
     match ty {
         DebugType::UnsignedInt { size, .. } | DebugType::SignedInt { size, .. } => *size as u32,
         DebugType::Bool => 1,
-        DebugType::Pointer { .. } => 4,
+        DebugType::Pointer { size, .. } => *size,
         DebugType::Struct { size, .. } => *size,
-        DebugType::Array { element, count, .. } => type_byte_size(element).saturating_mul(*count),
+        DebugType::Array { element, count, .. } => {
+            type_byte_size(element).saturating_mul(count.unwrap_or(0))
+        }
         DebugType::Opaque { size, .. } => *size,
     }
 }
@@ -407,11 +553,12 @@ pub fn decode_value(
                 type_id: tid,
             })
         }
-        DebugType::Pointer { name } => {
+        DebugType::Pointer { name, size } => {
             let tid = ensure_scalar_type(writer, cache, TypeKind::Int, name);
-            let val = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as i64;
+            let bytes = bytes.get(..*size as usize)?.iter().rev();
+            let val = bytes.fold(0, |word, byte| word << 8 | u64::from(*byte));
             Some(ValueRecord::Int {
-                i: val,
+                i: val as i64,
                 type_id: tid,
             })
         }
@@ -469,6 +616,7 @@ pub fn decode_value(
             element,
             count,
         } => {
+            let count = &(*count)?;
             let esz = type_byte_size(element) as usize;
             if esz == 0 || *count > 32 {
                 return None;
@@ -518,8 +666,10 @@ mod tests {
                 frame_base_expr: vec![0x9c],
                 ranges: vec![(3, 0x100, 0x140)],
                 variables: vec![],
+                has_other_signature: false,
             }],
             pc_to_source: vec![(42, 3, 0x110)],
+            lines: vec![],
         };
         let info = ElfDebugInfo::from_metadata(meta).expect("indexed metadata");
         assert_eq!(info.source_at_pc(42), Some((3, 0x110)));
@@ -551,6 +701,117 @@ mod tests {
             ..local
         };
         assert!(ElfDebugInfo::is_var_in_scope(&param, 3, 0x110, 15, false));
+    }
+
+    #[test]
+    fn a_function_returns_as_declared_when_its_variables_are_in_its_frame() {
+        let function = |name: &str, place: Option<&[u8]>| DebugFunction {
+            name: name.to_string(),
+            decl_file: Some("lib.rs".to_string()),
+            decl_line: 1,
+            return_type: None,
+            frame_base_expr: vec![],
+            ranges: vec![],
+            variables: place
+                .into_iter()
+                .map(|place| DebugVariable {
+                    name: "a".to_string(),
+                    is_parameter: false,
+                    decl_line: 1,
+                    ty: DebugType::Bool,
+                    location_expr: place.to_vec(),
+                    scope_ranges: vec![],
+                })
+                .collect(),
+            has_other_signature: false,
+        };
+        for (place, expected) in [
+            (&[0x91, 0x08][..], true),
+            (&[0x72, 0xc0, 0x00], true),
+            (&[0x78, 0x70], true),
+            // DW_OP_stack_value: the variable is the sum. DW_OP_deref: it is
+            // where the frame points to.
+            (&[0x78, 0x10, 0x9f], false),
+            (&[0x91, 0xc0, 0x00, 0x9f], false),
+            (&[0x91, 0x08, 0x06], false),
+            (&[0x5a], false),
+            (&[0x91], false),
+            (&[0x91, 0xc0], false),
+            (&[], false),
+        ] {
+            let meta = LinkedDebugMetadata {
+                functions: vec![function("one", Some(place)), function("other", None)],
+                pc_to_source: vec![(0, 0, 0)],
+                lines: vec![],
+            };
+            let info = ElfDebugInfo::from_metadata(meta).unwrap();
+            for function in &info.functions {
+                let name = &function.name;
+                assert_eq!(
+                    info.returns_as_declared(function),
+                    expected,
+                    "{name} {place:x?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_struct_around_one_scalar_is_one() {
+        let number = |size| DebugType::UnsignedInt {
+            name: format!("u{}", 8 * u32::from(size)),
+            size,
+        };
+        let of = |size, fields: &[(u32, DebugType)]| DebugType::Struct {
+            name: "S".to_string(),
+            size,
+            fields: fields
+                .iter()
+                .map(|(offset, ty)| ("f".to_string(), *offset, ty.clone()))
+                .collect(),
+        };
+        let array = |count| DebugType::Array {
+            name: "A".to_string(),
+            element: Box::new(number(4)),
+            count,
+        };
+        let pointer = || DebugType::Pointer {
+            name: "&u8".to_string(),
+            size: 4,
+        };
+        let unknown = || DebugType::Opaque {
+            name: "?".to_string(),
+            size: 0,
+        };
+        for one in [
+            number(8),
+            DebugType::Bool,
+            pointer(),
+            of(4, &[(0, number(4))]),
+            of(4, &[(0, of(4, &[(0, pointer())]))]),
+            // Beside something without bytes, like `PhantomData`. It is
+            // returned like the scalar, but `decode_value` doesn't read it.
+            of(4, &[(0, of(0, &[])), (0, number(4))]),
+        ] {
+            assert!(is_one_scalar(&one), "{one:?}");
+        }
+        for other in [
+            of(8, &[(0, number(4)), (4, number(4))]),
+            of(8, &[(0, pointer()), (4, number(4))]),
+            of(4, &[(0, of(4, &[(0, number(2)), (2, number(2))]))]),
+            // An enum, one with a field of its own, and a field with a gap.
+            of(8, &[]),
+            of(4, &[(0, unknown()), (0, number(4))]),
+            of(8, &[(0, number(4))]),
+            of(8, &[(4, number(4))]),
+            array(Some(1)),
+            array(Some(2)),
+            array(None),
+            of(4, &[(0, array(Some(1)))]),
+            unknown(),
+        ] {
+            assert!(!is_one_scalar(&other), "{other:?}");
+        }
     }
 
     #[test]
@@ -616,7 +877,7 @@ mod tests {
         let arr_ty = DebugType::Array {
             name: "[u32; 2]".to_string(),
             element: Box::new(u32_ty),
-            count: 2,
+            count: Some(2),
         };
         let arr_val = decode_value(&arr_ty, &raw, &mut *writer, &mut cache).unwrap();
         match arr_val {

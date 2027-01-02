@@ -3,7 +3,7 @@
 //! Steps through a PolkaVM program using step tracing and emits
 //! CodeTracer trace events (steps, calls, returns, variables).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use codetracer_trace_types::{EventLogKind, Line, NONE_VALUE, TypeKind, ValueRecord};
@@ -57,11 +57,35 @@ pub fn set_thread_local_gas_limit(limit: Option<i64>) {
 // canonical multi-stream container.
 const CTFS_FORMAT: TraceEventsFileFormat = TraceEventsFileFormat::Ctfs;
 
+use crate::arguments::read_arguments;
+use crate::code_layout;
 use crate::dwarf_variables::DwarfVariableInfo;
-use crate::elf_debug::{ElfDebugInfo, decode_value, type_byte_size};
+use crate::elf_debug::{ElfDebugInfo, decode_value, not_available};
 use crate::host_functions::{self, HostFunctionHandler, NoOpHostFunctionHandler};
 use crate::solidity;
 use crate::source_map::SourceMapper;
+
+/// The instructions at the source position a function starts with: those
+/// before its first statement.
+fn prologue(
+    start: Option<u32>,
+    instruction_at_pc: &BTreeMap<u32, Instruction>,
+    source_mapper: &SourceMapper,
+) -> Vec<Instruction> {
+    let Some(start) = start else {
+        return Vec::new();
+    };
+    let position =
+        |pc| source_mapper.resolve_with_column(polkavm_common::program::ProgramCounter(pc));
+    let Some(first) = position(start) else {
+        return Vec::new();
+    };
+    instruction_at_pc
+        .range(start..)
+        .take_while(|(pc, _)| position(**pc) == Some(first))
+        .map(|(_, instruction)| *instruction)
+        .collect()
+}
 
 fn is_user_source_path(path: &Path) -> bool {
     let s = path.to_string_lossy();
@@ -174,7 +198,7 @@ impl ShadowCallStack {
     ) -> FrameTransition {
         match *instruction {
             Instruction::load_imm_and_jump(link, value, target) if link.get() == Reg::RA => {
-                self.frames.push(Some(value));
+                self.frames.push(Some(value as u32));
                 FrameTransition::Call {
                     name: format!("fn_at_pc_{target}"),
                     pc: Some(target),
@@ -183,12 +207,12 @@ impl ShadowCallStack {
             Instruction::load_imm_and_jump_indirect(link, base, value, offset)
                 if link.get() == Reg::RA =>
             {
-                let target = (reg(base.get()) as u32).wrapping_add(offset);
-                self.frames.push(Some(value));
+                let target = (reg(base.get()) as u32).wrapping_add(offset as u32);
+                self.frames.push(Some(value as u32));
                 self.call_to(target)
             }
             Instruction::jump_indirect(base, offset) if base.get() == Reg::RA => {
-                let target = (reg(Reg::RA) as u32).wrapping_add(offset);
+                let target = (reg(Reg::RA) as u32).wrapping_add(offset as u32);
                 if let Some(closed) = self.frames_closed_by(target) {
                     self.frames.truncate(self.frames.len() - closed);
                     FrameTransition::Return(closed)
@@ -249,14 +273,13 @@ impl ShadowCallStack {
 /// `ShadowCallStack::enter_without_call`); `record()` links ELF files
 /// without optimisation, where the linker fuses every call, so that path
 /// is defensive.
-fn unfused_call_returns(instruction_at_pc: &HashMap<u32, Instruction>) -> HashSet<u32> {
-    let mut pcs: Vec<u32> = instruction_at_pc.keys().copied().collect();
-    pcs.sort_unstable();
+fn unfused_call_returns(instruction_at_pc: &BTreeMap<u32, Instruction>) -> HashSet<u32> {
+    let pcs: Vec<u32> = instruction_at_pc.keys().copied().collect();
     pcs.iter()
         .enumerate()
         .filter_map(|(i, pc)| {
             let linked = match instruction_at_pc[pc] {
-                Instruction::load_imm(reg, value) if reg.get() == Reg::RA => value,
+                Instruction::load_imm(reg, value) if reg.get() == Reg::RA => value as u32,
                 Instruction::load_imm64(reg, value) if reg.get() == Reg::RA => {
                     u32::try_from(value).ok()?
                 }
@@ -426,6 +449,7 @@ impl PolkaVmTracer {
         elf_debug: Option<&ElfDebugInfo>,
     ) -> Result<()> {
         // -- 1. Parse the program blob ---------------------------------------------------
+        code_layout::check(blob_bytes)?;
         let blob = ProgramBlob::parse(blob_bytes.to_vec().into())
             .map_err(|e| eyre!("failed to parse program blob: {e}"))?;
 
@@ -444,7 +468,12 @@ impl PolkaVmTracer {
             None
         };
 
-        let source_mapper = SourceMapper::from_blob(&blob);
+        // An ELF's lines are in its own table: the program's can lack some of
+        // them (see vendor/polkavm-linker/CODETRACER.md).
+        let source_mapper = match elf_debug {
+            Some(debug) => SourceMapper::from_lines(&debug.lines),
+            None => SourceMapper::from_blob(&blob),
+        };
         let variable_info = DwarfVariableInfo::from_blob(&blob);
 
         // Pre-build a `pc -> Instruction` lookup so the step loop can detect
@@ -452,8 +481,11 @@ impl PolkaVmTracer {
         // `jump_indirect`) without re-parsing the bytecode on every step.
         // PolkaVM doesn't expose `Module::blob()` publicly, so we capture the
         // instructions while we still own the parsed `ProgramBlob` here.
-        let instruction_at_pc: HashMap<u32, Instruction> = blob
-            .instructions()
+        let instructions: Vec<_> = blob.instructions().collect();
+        let padding = code_layout::padding(blob.isa(), &instructions);
+        let instruction_at_pc: BTreeMap<u32, Instruction> = instructions
+            .iter()
+            .filter(|parsed| !padding.contains(&parsed.offset.0))
             .map(|parsed| (parsed.offset.0, parsed.kind))
             .collect();
         let jump_table: Vec<u32> = blob.jump_table().into_iter().map(|pc| pc.0).collect();
@@ -584,7 +616,7 @@ impl PolkaVmTracer {
         //   `pc + 1`. The blob is not source, so it gets the
         //   conventional table rather than the newline-split bytes of
         //   the binary.
-        let mut registered_paths: HashSet<PathBuf> = HashSet::new();
+        let mut registered_paths = LineTables::new();
         for path in source_mapper.distinct_paths() {
             ensure_path_with_line_lengths(&mut *tracer.writer, path, &mut registered_paths);
         }
@@ -634,6 +666,7 @@ impl PolkaVmTracer {
                 debug,
                 &source_mapper,
                 &instruction_at_pc,
+                &padding,
                 jump_table,
                 blob_path,
                 &mut registered_paths,
@@ -667,6 +700,7 @@ impl PolkaVmTracer {
                 &source_mapper,
                 &variable_info,
                 &instruction_at_pc,
+                &padding,
                 jump_table,
                 blob_path,
                 &mut registered_paths,
@@ -700,10 +734,11 @@ impl PolkaVmTracer {
         entry_point: polkavm_common::program::ProgramCounter,
         debug: &ElfDebugInfo,
         source_mapper: &SourceMapper,
-        instruction_at_pc: &HashMap<u32, Instruction>,
+        instruction_at_pc: &BTreeMap<u32, Instruction>,
+        padding: &HashSet<u32>,
         jump_table: Vec<u32>,
         blob_path: &Path,
-        registered_paths: &mut HashSet<PathBuf>,
+        registered_paths: &mut LineTables,
     ) -> Result<()> {
         struct ActiveFrame {
             func_idx: Option<usize>,
@@ -858,25 +893,24 @@ impl PolkaVmTracer {
                                 registered_paths,
                             );
 
-                            // Stage real Rust parameter arguments from A0..A5 before Call.
-                            let mut reg_idx = 0usize;
-                            for param in func.variables.iter().filter(|v| v.is_parameter) {
-                                let sz = type_byte_size(&param.ty) as usize;
-                                if sz == 0 || sz > 4 || reg_idx >= arg_regs.len() {
-                                    reg_idx += sz.div_ceil(4).max(1);
-                                    continue;
-                                }
-                                let raw = instance.reg(arg_regs[reg_idx]) as u32;
-                                let bytes = raw.to_le_bytes();
-                                if let Some(val) = decode_value(
-                                    &param.ty,
-                                    &bytes[..sz],
-                                    &mut *self.writer,
-                                    &mut type_cache,
-                                ) {
-                                    let _ = TraceWriter::arg(&mut *self.writer, &param.name, val);
-                                }
-                                reg_idx += 1;
+                            // Stage the function's arguments before its call.
+                            let prologue = prologue(target, instruction_at_pc, source_mapper);
+                            let arguments = read_arguments(func, &prologue, instance);
+                            let parameters = func.variables.iter().filter(|v| v.is_parameter);
+                            for (param, bytes) in parameters.zip(arguments) {
+                                let val = bytes.and_then(|bytes| {
+                                    decode_value(
+                                        &param.ty,
+                                        &bytes,
+                                        &mut *self.writer,
+                                        &mut type_cache,
+                                    )
+                                    .ok_or("the recorder doesn't read values of its type")
+                                });
+                                let val = val.unwrap_or_else(|reason| {
+                                    not_available(reason, &mut *self.writer, &mut type_cache)
+                                });
+                                let _ = TraceWriter::arg(&mut *self.writer, &param.name, val);
                             }
 
                             let callee_fn_id = TraceWriter::ensure_function_id(
@@ -938,6 +972,10 @@ impl PolkaVmTracer {
             }
 
             match interrupt {
+                InterruptKind::Step
+                    if instance
+                        .program_counter()
+                        .is_some_and(|pc| padding.contains(&pc.0)) => {}
                 InterruptKind::Step => {
                     step_count += 1;
                     let pc = match instance.program_counter() {
@@ -1043,7 +1081,7 @@ impl PolkaVmTracer {
                                     &mut *self.writer,
                                     source_path,
                                     Line(line as i64),
-                                    column.map(|c| Line(c as i64)),
+                                    step_column(registered_paths, source_path, line, column),
                                 );
                                 frame.last_line = Some(current_loc);
                                 // Emit all currently-initialized locals (params + `decl_line < line`)
@@ -1230,10 +1268,11 @@ impl PolkaVmTracer {
         instance: &mut polkavm::RawInstance,
         source_mapper: &SourceMapper,
         variable_info: &DwarfVariableInfo,
-        instruction_at_pc: &HashMap<u32, Instruction>,
+        instruction_at_pc: &BTreeMap<u32, Instruction>,
+        padding: &HashSet<u32>,
         jump_table: Vec<u32>,
         blob_path: &Path,
-        registered_paths: &mut HashSet<PathBuf>,
+        registered_paths: &mut LineTables,
     ) -> Result<()> {
         let reg_type_id = self.reg_type_id.unwrap();
         let args_seq_type_id = self.args_seq_type_id.unwrap();
@@ -1259,6 +1298,10 @@ impl PolkaVmTracer {
             }
 
             match interrupt {
+                InterruptKind::Step
+                    if instance
+                        .program_counter()
+                        .is_some_and(|pc| padding.contains(&pc.0)) => {}
                 InterruptKind::Step => {
                     step_count += 1;
 
@@ -1301,7 +1344,7 @@ impl PolkaVmTracer {
                             &mut *self.writer,
                             source_path,
                             Line(line as i64),
-                            column.map(|c| Line(c as i64)),
+                            step_column(registered_paths, source_path, line, column),
                         );
                         prev_line = Some(current_loc);
                     }
@@ -1902,6 +1945,20 @@ fn line_table_for_path(path: &Path) -> Vec<u32> {
     lines
 }
 
+/// The registered source files with their line tables.
+type LineTables = HashMap<PathBuf, Vec<u32>>;
+
+/// A step's column, inside of its line. A compiler puts the end of a function
+/// behind its closing brace, where the line has no position any more: the step
+/// would be read as one in a later line.
+fn step_column(tables: &LineTables, path: &Path, line: u32, column: Option<u32>) -> Option<Line> {
+    let length = (line as usize)
+        .checked_sub(1)
+        .and_then(|line| tables.get(path)?.get(line));
+    let last = length.map_or(u32::MAX, |&length| length.max(1));
+    column.map(|column| Line(i64::from(column.min(last))))
+}
+
 /// Register a source `path` with its per-line table (see
 /// [`line_table_for_path`]), once per recorder lifetime. Subsequent calls
 /// for the same path are no-ops: a file's table is fixed when it is first
@@ -1909,9 +1966,9 @@ fn line_table_for_path(path: &Path) -> Vec<u32> {
 fn ensure_path_with_line_lengths(
     writer: &mut dyn TraceWriter,
     path: &Path,
-    registered_paths: &mut HashSet<PathBuf>,
+    registered_paths: &mut LineTables,
 ) {
-    if path.as_os_str().is_empty() || registered_paths.contains(path) {
+    if path.as_os_str().is_empty() || registered_paths.contains_key(path) {
         return;
     }
     register_path_with_table(writer, path, &line_table_for_path(path), registered_paths);
@@ -1926,11 +1983,12 @@ fn register_path_with_table(
     writer: &mut dyn TraceWriter,
     path: &Path,
     table: &[u32],
-    registered_paths: &mut HashSet<PathBuf>,
+    registered_paths: &mut LineTables,
 ) {
-    if !registered_paths.insert(path.to_path_buf()) {
+    if registered_paths.contains_key(path) {
         return;
     }
+    registered_paths.insert(path.to_path_buf(), table.to_vec());
     if let Err(err) = TraceWriter::register_path_with_line_lengths(writer, path, table) {
         eprintln!(
             "[codetracer-polkavm-recorder] register_path_with_line_lengths failed for {}: {} \
@@ -1974,10 +2032,10 @@ fn describe_memory_access(
     // the base register's low 32 bits, wrapping (`InterpretedInstance::
     // load` / `store`), so a negative offset wraps rather than carrying
     // into bit 32.
-    let direct = |op_name, imm: u32, size: u32| Some((op_name, imm, size));
-    let indirect = |op_name, base: polkavm_common::program::RawReg, imm: u32, size: u32| {
+    let direct = |op_name, imm: i32, size: u32| Some((op_name, imm as u32, size));
+    let indirect = |op_name, base: polkavm_common::program::RawReg, imm: i32, size: u32| {
         let base_val = reg(base.get()) as u32;
-        Some((op_name, base_val.wrapping_add(imm), size))
+        Some((op_name, base_val.wrapping_add(imm as u32), size))
     };
 
     match instruction {
@@ -2037,7 +2095,7 @@ mod tests {
         use super::super::{FrameTransition, ShadowCallStack, unfused_call_returns};
         use polkavm::Reg;
         use polkavm_common::program::{Instruction, RawReg};
-        use std::collections::{HashMap, HashSet};
+        use std::collections::{BTreeMap, HashSet};
 
         const HOST: u32 = 0xFFFF_0000;
 
@@ -2138,7 +2196,7 @@ mod tests {
         fn every_load_imm_into_ra_links_a_return_unless_ra_is_jumped_through_next() {
             let ra = RawReg::from(Reg::RA);
             let t0 = RawReg::from(Reg::T0);
-            let code: HashMap<u32, Instruction> = HashMap::from([
+            let code: BTreeMap<u32, Instruction> = BTreeMap::from([
                 (0, Instruction::load_imm(ra, 2)),
                 (6, Instruction::jump(40)),
                 (11, Instruction::load_imm(ra, 4)),
@@ -2348,8 +2406,8 @@ mod tests {
         builder.set_ro_data_size(msg.len() as u32);
         builder.set_code(
             &[
-                Instruction::load_imm(RawReg::from(Reg::A0), ro_addr),
-                Instruction::load_imm(RawReg::from(Reg::A1), msg.len() as u32),
+                Instruction::load_imm(RawReg::from(Reg::A0), ro_addr as i32),
+                Instruction::load_imm(RawReg::from(Reg::A1), msg.len() as i32),
                 Instruction::ecalli(28),
                 Instruction::jump_indirect(RawReg::from(Reg::RA), 0),
             ],

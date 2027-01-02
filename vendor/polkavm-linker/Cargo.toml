@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.86.0"
 name = "polkavm-linker"
-version = "0.32.0"
+version = "0.38.0"
 authors = [
     "Jan Bujak <jan@parity.io>",
     "Parity Technologies <admin@parity.io>",
@@ -65,7 +65,7 @@ features = [
 default-features = false
 
 [dependencies.polkavm-common]
-version = "0.32.0"
+version = "0.38.0"
 features = ["alloc"]
 
 [dependencies.regalloc2]
@@ -195,6 +195,10 @@ unused_self = "warn"
 unwrap_or_default = "allow"
 use_debug = "warn"
 used_underscore_binding = "warn"
+
+[lints.rust]
+mismatched_lifetime_syntaxes = "allow"
+unknown_lints = "allow"
 
 [lints.rust.unexpected_cfgs]
 level = "warn"

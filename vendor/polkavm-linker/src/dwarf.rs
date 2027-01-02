@@ -41,9 +41,7 @@ where
 struct AttributeParser<R: gimli::Reader> {
     depth: usize,
     low_pc: Option<SectionTarget>,
-    // codetracer patch: `DW_AT_low_pc`'s address when no relocation names its
-    // target (an executable's DWARF, whose relocations the ELF does not keep
-    // against `.debug_info`); resolved through the section map instead.
+    // codetracer: `DW_AT_low_pc`'s address when no relocation names its target.
     low_pc_address: Option<u64>,
     high_pc: Option<SectionTarget>,
     size: Option<u64>,
@@ -202,15 +200,16 @@ impl<R: gimli::Reader> AttributeParser<R> {
         &self,
         sections: &Sections,
         relocations: &BTreeMap<SectionTarget, RelocationKind>,
-        section_map: &RangeMap<SectionIndex>,
+        // codetracer: with the section map, a `DW_AT_low_pc` without a relocation
+        // is taken at its own address. Without it, all is as published.
+        section_map: Option<&RangeMap<SectionIndex>>,
         unit: &Unit<R>,
         mut callback: impl FnMut(Source),
     ) -> Result<(), ProgramFromElfError> {
-        // codetracer patch: a `DW_AT_low_pc` without a relocation is filed at
-        // its own address. Address 0 is a discarded function's tombstone.
         let low_pc = self.low_pc.or_else(|| {
+            // Address 0 is the one of a function that was discarded.
             let address = self.low_pc_address.filter(|&address| address != 0)?;
-            let (range, &section_index) = section_map.get(address)?;
+            let (range, &section_index) = section_map?.get(address)?;
             Some(SectionTarget {
                 section_index,
                 offset: address - range.start,
@@ -279,13 +278,35 @@ impl<R: gimli::Reader> AttributeParser<R> {
         value: AttributeValue<R>,
     ) -> Result<(), ProgramFromElfError> {
         log::trace!("{:->depth$}{name}", ">", depth = self.depth);
+        let mut handle_data_form = |value: u64, offset: Option<<R as Reader>::Offset>, form_size| {
+            if let Some(size) = offset.and_then(|offset| {
+                try_fetch_size_from_offset_relocation(
+                    relocations,
+                    SectionTarget {
+                        section_index: sections.debug_info.index(),
+                        offset: offset.into_u64(),
+                    },
+                )
+            }) {
+                log::trace!("  = DW_AT_low_pc + {size} (size/data{form_size}+reloc)");
+                self.size = Some(size);
+            } else {
+                log::trace!("  = DW_AT_low_pc + {value} (size/data{form_size})");
+                self.size = Some(value);
+            }
+            Ok(())
+        };
 
         struct UnsupportedValue<R>(AttributeValue<R>)
         where
             R: gimli::Reader;
         match name {
+            // Match Addr explicitly — DW_FORM_data2/4/8 also carry offsets now.
             gimli::DW_AT_low_pc => match value.clone() {
-                AttributeValue { offset: Some(offset), .. } => {
+                AttributeValue {
+                    value: gimli::AttributeValue::Addr(address),
+                    offset: Some(offset),
+                } => {
                     let relocation_target = SectionTarget {
                         section_index: sections.debug_info.index(),
                         offset: offset.into_u64(),
@@ -294,7 +315,7 @@ impl<R: gimli::Reader> AttributeParser<R> {
                     if let Some(target) = try_fetch_relocation(relocations, relocation_target, self.is_64bit)? {
                         log::trace!("  = {target} (address)");
                         self.low_pc = Some(target);
-                    } else if let gimli::AttributeValue::Addr(address) = value.value {
+                    } else {
                         self.low_pc_address = Some(address);
                     }
 
@@ -315,8 +336,14 @@ impl<R: gimli::Reader> AttributeParser<R> {
                 }
                 _ => Err(UnsupportedValue(value)),
             },
+            // DW_AT_high_pc: absolute address (Addr) or size relative to low_pc (Data).
+            // On RISC-V, Data forms use ADD/SUB relocation pairs; try relocation first.
             gimli::DW_AT_high_pc => match value {
-                AttributeValue { offset: Some(offset), .. } => {
+                // Addr form — same as DW_AT_low_pc.
+                AttributeValue {
+                    value: gimli::AttributeValue::Addr(_),
+                    offset: Some(offset),
+                } => {
                     let relocation_target = SectionTarget {
                         section_index: sections.debug_info.index(),
                         offset: offset.into_u64(),
@@ -351,21 +378,17 @@ impl<R: gimli::Reader> AttributeParser<R> {
                     Ok(())
                 }
                 AttributeValue {
+                    value: gimli::AttributeValue::Data2(value),
+                    offset,
+                } => handle_data_form(value.into(), offset, 2),
+                AttributeValue {
                     value: gimli::AttributeValue::Data4(value),
-                    ..
-                } => {
-                    log::trace!("  = DW_AT_low_pc + {value} (size/data4)");
-                    self.size = Some(u64::from(value));
-                    Ok(())
-                }
+                    offset,
+                } => handle_data_form(value.into(), offset, 4),
                 AttributeValue {
                     value: gimli::AttributeValue::Data8(value),
-                    ..
-                } => {
-                    log::trace!("  = DW_AT_low_pc + {value} (size/data8)");
-                    self.size = Some(value);
-                    Ok(())
-                }
+                    offset,
+                } => handle_data_form(value, offset, 8),
                 _ => Err(UnsupportedValue(value)),
             },
             gimli::DW_AT_ranges => match value {
@@ -392,21 +415,14 @@ impl<R: gimli::Reader> AttributeParser<R> {
                 }
                 _ => Err(UnsupportedValue(value)),
             },
+            // No relocation needed — accept any offset value.
             gimli::DW_AT_linkage_name | gimli::DW_AT_MIPS_linkage_name => {
-                if let AttributeValue { value, offset: None } = value {
-                    self.linkage_name = Some(value);
-                    Ok(())
-                } else {
-                    Err(UnsupportedValue(value))
-                }
+                self.linkage_name = Some(value.value);
+                Ok(())
             }
             gimli::DW_AT_name => {
-                if let AttributeValue { value, offset: None } = value {
-                    self.name = Some(value);
-                    Ok(())
-                } else {
-                    Err(UnsupportedValue(value))
-                }
+                self.name = Some(value.value);
+                Ok(())
             }
             gimli::DW_AT_abstract_origin | gimli::DW_AT_specification => {
                 let value = value;
@@ -464,50 +480,27 @@ impl<R: gimli::Reader> AttributeParser<R> {
                 }
                 _ => Err(UnsupportedValue(value)),
             },
+            // No relocation needed — accept any offset value.
             gimli::DW_AT_decl_line => {
-                if let AttributeValue {
-                    value: ref inner,
-                    offset: None,
-                } = value
-                {
-                    if let Some(value) = inner.udata_value() {
-                        self.decl_line = Some(value as u32);
-                        Ok(())
-                    } else {
-                        Err(UnsupportedValue(value))
-                    }
+                if let Some(value) = value.value.udata_value() {
+                    self.decl_line = Some(value as u32);
+                    Ok(())
                 } else {
                     Err(UnsupportedValue(value))
                 }
             }
             gimli::DW_AT_call_line => {
-                if let AttributeValue {
-                    value: ref inner,
-                    offset: None,
-                } = value
-                {
-                    if let Some(value) = inner.udata_value() {
-                        self.call_line = Some(value as u32);
-                        Ok(())
-                    } else {
-                        Err(UnsupportedValue(value))
-                    }
+                if let Some(value) = value.value.udata_value() {
+                    self.call_line = Some(value as u32);
+                    Ok(())
                 } else {
                     Err(UnsupportedValue(value))
                 }
             }
             gimli::DW_AT_call_column => {
-                if let AttributeValue {
-                    value: ref inner,
-                    offset: None,
-                } = value
-                {
-                    if let Some(value) = inner.udata_value() {
-                        self.call_column = Some(value as u32);
-                        Ok(())
-                    } else {
-                        Err(UnsupportedValue(value))
-                    }
+                if let Some(value) = value.value.udata_value() {
+                    self.call_column = Some(value as u32);
+                    Ok(())
                 } else {
                     Err(UnsupportedValue(value))
                 }
@@ -634,6 +627,23 @@ fn try_fetch_relocation(
     Ok(Some(*target))
 }
 
+/// Resolves an ADD/SUB relocation pair into a size (`target - origin`).
+/// Returns `None` if no matching `Offset` relocation exists.
+fn try_fetch_size_from_offset_relocation(
+    relocations: &BTreeMap<SectionTarget, RelocationKind>,
+    relocation_target: SectionTarget,
+) -> Option<u64> {
+    let relocation = relocations.get(&relocation_target)?;
+    match relocation {
+        RelocationKind::Offset {
+            origin,
+            target,
+            size: SizeRelocationSize::Generic(..),
+        } if origin.section_index == target.section_index && target.offset >= origin.offset => Some(target.offset - origin.offset),
+        _ => None,
+    }
+}
+
 fn try_fetch_size_relocation(
     relocations: &BTreeMap<SectionTarget, RelocationKind>,
     relocation_target: SectionTarget,
@@ -644,10 +654,11 @@ fn try_fetch_size_relocation(
     };
 
     match relocation {
+        // Accept Generic (ADD/SUB) and Uleb128 (SET_ULEB128/SUB_ULEB128) offset relocations.
         RelocationKind::Offset {
             origin,
             target,
-            size: SizeRelocationSize::Generic(..),
+            size: SizeRelocationSize::Generic(..) | SizeRelocationSize::Uleb128,
         } if origin.section_index == target.section_index && target.offset >= origin.offset => {
             Ok(Some((origin.section_index, (origin.offset..target.offset).into())))
         }
@@ -820,26 +831,36 @@ where
         let mut iter = program.header().instructions();
 
         let input = program.header().raw_program_buf();
-        let mut target = None;
-        // codetracer patch: the line-program address `target` corresponds to.
-        // `target` is only moved by instructions that carry a relocation
-        // (`DW_LNE_set_address`, a relocated `DW_LNS_advance_pc` /
-        // `DW_LNS_fixed_advance_pc`); special opcodes and unrelocated advances
-        // move only the row's address. Each row is filed at `target` plus how
-        // far its address has moved since, instead of at `target` itself, which
-        // put every row of a function at the function's first instruction.
-        let mut target_address: Option<u64> = None;
+        let mut target: Option<SectionTarget> = None;
+        let mut reset_row = false;
         loop {
-            row.reset(program.header());
-            let mut target_moved = false;
+            if reset_row {
+                reset_row = false;
+                row.reset(program.header());
+            }
             let tracker = input.start_tracking();
             let Some(instruction) = iter.next_instruction(program.header())? else {
                 break;
             };
 
             match instruction {
-                LineInstruction::Special(..)
-                | LineInstruction::Copy
+                // Special opcodes advance address and line; update `target` accordingly.
+                LineInstruction::Special(..) | LineInstruction::ConstAddPc => {
+                    if let Some(ref mut t) = target {
+                        let header = program.header();
+                        let offset = if let LineInstruction::Special(opcode) = instruction {
+                            u64::from(opcode)
+                        } else {
+                            255u64
+                        };
+                        let adjusted_opcode = offset - u64::from(header.opcode_base());
+                        let operation_advance = adjusted_opcode / u64::from(header.line_range());
+                        let address_advance = operation_advance * u64::from(header.minimum_instruction_length());
+                        t.offset += address_advance;
+                    }
+                }
+
+                LineInstruction::Copy
                 | LineInstruction::AdvanceLine(..)
                 | LineInstruction::SetFile(..)
                 | LineInstruction::SetColumn(..)
@@ -856,23 +877,23 @@ where
                 | LineInstruction::UnknownStandardN(..)
                 | LineInstruction::UnknownExtended(..) => {}
 
-                LineInstruction::AdvancePc(..) | LineInstruction::ConstAddPc => {
+                // AdvancePc: use relocation if present, otherwise advance by delta.
+                LineInstruction::AdvancePc(operation_advance) => {
                     let relocation_target = SectionTarget {
                         section_index,
                         offset: *tracker.list().last().unwrap(),
                     };
 
-                    if let Ok(None) = try_fetch_size_relocation(relocations, relocation_target, is_64bit) {
-                        target = None;
-                        target_moved = true;
-                    } else {
-                        // TODO: Some toolchains emit a size-style relocation (pair/origin..target),
-                        // while others may emit a direct absolute relocation. Try the size
-                        // relocation first (as used for `FixedAddPc`) and fall back to the
-                        // simple address relocation if no size relocation is present.
-                        return Err(ProgramFromElfError::other(
-                            "Unhandled relocation target for line program instruction: {instruction:?}",
-                        ));
+                    if let Some((target_section_index, target_range)) = try_fetch_size_relocation(relocations, relocation_target, is_64bit)?
+                    {
+                        target = Some(SectionTarget {
+                            section_index: target_section_index,
+                            offset: target_range.end,
+                        });
+                    } else if let Some(ref mut t) = target {
+                        let header = program.header();
+                        let address_advance = operation_advance * u64::from(header.minimum_instruction_length());
+                        t.offset += address_advance;
                     }
                 }
 
@@ -883,7 +904,6 @@ where
                     };
 
                     target = try_fetch_relocation(relocations, relocation_target, is_64bit)?;
-                    target_moved = true;
                 }
 
                 LineInstruction::FixedAddPc(..) => {
@@ -892,7 +912,6 @@ where
                         offset: *tracker.list().last().unwrap(),
                     };
 
-                    target_moved = true;
                     target =
                         try_fetch_size_relocation(relocations, relocation_target, is_64bit)?.map(|(target_section_index, target_range)| {
                             SectionTarget {
@@ -903,13 +922,11 @@ where
                 }
             }
 
-            let emits_row = row.execute(instruction, &mut program)?;
-            if target_moved {
-                target_address = target.map(|_| row.address());
-            }
-            if !emits_row {
+            if !row.execute(instruction, &mut program)? {
                 continue;
             }
+
+            reset_row = row.end_sequence();
 
             let tombstone_address = !0 >> (64 - program.header().encoding().address_size * 8);
             if row.address() == tombstone_address {
@@ -985,17 +1002,10 @@ where
                     };
 
                     target = Some(section_target);
-                    target_address = Some(row.address());
                 }
             }
 
-            let Some(target) = target.map(|target| match target_address {
-                Some(at) if row.address() >= at => SectionTarget {
-                    section_index: target.section_index,
-                    offset: target.offset + (row.address() - at),
-                },
-                _ => target,
-            }) else {
+            let Some(target) = target else {
                 // Sometimes the entries seem to not have any relocation attached to them
                 // and have all zeros set by the compiler, e.g. I've seen this as the end
                 // of the line program:
@@ -1087,6 +1097,8 @@ where
     subprograms: Vec<SubProgram<R>>,
     strings: &'a mut StringCache,
     is_64bit: bool,
+    // codetracer: see `for_each_range`.
+    section_map_for_low_pc: Option<&'a RangeMap<SectionIndex>>,
 }
 
 impl<'a, R> DwarfWalker<'a, R>
@@ -1583,7 +1595,7 @@ where
                     is_declaration: parser.is_declaration,
                 };
 
-                parser.for_each_range(&self.sections, self.relocations, self.section_map, unit, |source| {
+                parser.for_each_range(&self.sections, self.relocations, self.section_map_for_low_pc, unit, |source| {
                     if !source.offset_range.is_empty() {
                         subprogram.sources.push(source);
                     }
@@ -1719,7 +1731,7 @@ where
                     ));
                 };
 
-                parser.for_each_range(&self.sections, self.relocations, self.section_map, unit, |source| {
+                parser.for_each_range(&self.sections, self.relocations, self.section_map_for_low_pc, unit, |source| {
                     let inlined = Inlined {
                         source,
                         inlined: Vec::new(),
@@ -1919,27 +1931,34 @@ struct LineEntry {
     location: SourceCodeLocation,
 }
 
+/// codetracer: the type of a variable, as far as a recorder can show it.
 #[derive(Debug, Clone)]
 pub enum DebugType {
     UnsignedInt { name: String, size: u8 },
     SignedInt { name: String, size: u8 },
     Bool,
-    Pointer { name: String },
+    Pointer { name: String, size: u32 },
     Struct { name: String, size: u32, fields: Vec<(String, u32, DebugType)> },
-    Array { name: String, element: Box<DebugType>, count: u32 },
+    /// `count` is `None` when the debug info does not say it.
+    Array { name: String, element: Box<DebugType>, count: Option<u32> },
+    /// Anything else. A size of 0 is an unknown one.
     Opaque { name: String, size: u32 },
 }
 
+/// codetracer: a parameter or local variable of a [`DebugFunction`].
 #[derive(Debug, Clone)]
 pub struct DebugVariable {
     pub name: String,
     pub is_parameter: bool,
     pub decl_line: u32,
     pub ty: DebugType,
+    /// The DWARF expression of its place. Empty when the compiler gave none
+    /// or one place for each part of the function.
     pub location_expr: Vec<u8>,
     pub scope_ranges: Vec<(u32, u64, u64)>,
 }
 
+/// codetracer: a function with code. Ranges are (ELF section, start, end).
 #[derive(Debug, Clone)]
 pub struct DebugFunction {
     pub name: String,
@@ -1949,12 +1968,31 @@ pub struct DebugFunction {
     pub frame_base_expr: Vec<u8>,
     pub ranges: Vec<(u32, u64, u64)>,
     pub variables: Vec<DebugVariable>,
+    /// The compiler changed the parameters or the return value, so their
+    /// registers are not the ones of the function's type.
+    pub has_other_signature: bool,
 }
 
+/// codetracer: the source position of the instruction at `pc`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugLine {
+    pub pc: u32,
+    pub path: String,
+    pub line: u32,
+    pub column: Option<u32>,
+    /// The position is in a function that was inlined, by the compiler or
+    /// by the linker.
+    pub is_inlined: bool,
+}
+
+/// codetracer: what the ELF's debug info says about the linked program.
+/// It stands beside the program and is no part of it.
 #[derive(Debug, Clone, Default)]
 pub struct LinkedDebugMetadata {
     pub functions: Vec<DebugFunction>,
+    /// (program counter, ELF section, offset in the section)
     pub pc_to_source: Vec<(u32, u32, u64)>,
+    pub lines: Vec<DebugLine>,
 }
 
 #[derive(Default)]
@@ -1962,9 +2000,12 @@ pub(crate) struct DwarfInfo {
     // This is not the most efficient representation, but it's invariant
     // to any transformations that might be applied to the code.
     pub location_map: HashMap<SectionTarget, Arc<[Location]>>,
+    // codetracer: only with `for_recorder`.
     pub functions: Vec<DebugFunction>,
 }
 
+/// Wraps a gimli `AttributeValue` with its byte offset in `.debug_info`
+/// for relocation lookup (needed for RISC-V ADD/SUB relocation pairs).
 struct AttributeValue<R>
 where
     R: gimli::Reader,
@@ -2089,16 +2130,24 @@ where
                 AttributeValue::Data1(data)
             }
             gimli::constants::DW_FORM_data2 => {
+                let offset = input.offset_from(input_base);
                 let data = input.read_u16()?;
-                AttributeValue::Data2(data)
+                break Ok(self::AttributeValue {
+                    value: AttributeValue::Data2(data),
+                    offset: Some(offset),
+                });
             }
             gimli::constants::DW_FORM_data4 => {
                 if encoding.format == gimli::Format::Dwarf32 && allow_section_offset(attribute.name(), encoding.version) {
                     let offset = input.read_offset(gimli::Format::Dwarf32)?;
                     AttributeValue::SecOffset(offset)
                 } else {
+                    let offset = input.offset_from(input_base);
                     let data = input.read_u32()?;
-                    AttributeValue::Data4(data)
+                    break Ok(self::AttributeValue {
+                        value: AttributeValue::Data4(data),
+                        offset: Some(offset),
+                    });
                 }
             }
             gimli::constants::DW_FORM_data8 => {
@@ -2106,8 +2155,12 @@ where
                     let offset = input.read_offset(gimli::Format::Dwarf64)?;
                     AttributeValue::SecOffset(offset)
                 } else {
+                    let offset = input.offset_from(input_base);
                     let data = input.read_u64()?;
-                    AttributeValue::Data8(data)
+                    break Ok(self::AttributeValue {
+                        value: AttributeValue::Data8(data),
+                        offset: Some(offset),
+                    });
                 }
             }
             gimli::constants::DW_FORM_data16 => {
@@ -2406,6 +2459,8 @@ pub(crate) fn load_dwarf(
     elf: &Elf,
     relocations: &BTreeMap<SectionTarget, RelocationKind>,
     section_map: &RangeMap<SectionIndex>,
+    // codetracer: `false` is the published behaviour.
+    for_recorder: bool,
 ) -> Result<DwarfInfo, ProgramFromElfError> {
     log::trace!("Loading DWARF...");
 
@@ -2476,7 +2531,12 @@ pub(crate) fn load_dwarf(
 
     units.sort_by_key(|unit| unit.offset);
 
-    let functions = extract_debug_functions(&dwarf, &units, &sections, relocations, section_map, is_64bit);
+    let functions = if for_recorder {
+        extract_debug_functions(&dwarf, &units, &sections, relocations, section_map, is_64bit)
+    } else {
+        Vec::new()
+    };
+
     let walker = DwarfWalker {
         sections,
         relocations,
@@ -2489,20 +2549,23 @@ pub(crate) fn load_dwarf(
         subprograms: Default::default(),
         strings: string_cache,
         is_64bit,
+        section_map_for_low_pc: for_recorder.then_some(section_map),
     };
 
     let location_map = walker.run()?;
     Ok(DwarfInfo { location_map, functions })
 }
 
+// codetracer: from here to the end of the file, all is ours.
+
 #[derive(Clone)]
 enum RawDebugType {
     UnsignedInt { name: String, size: u8 },
     SignedInt { name: String, size: u8 },
     Bool,
-    Pointer { name: String },
+    Pointer { name: String, size: u32 },
     Struct { name: String, size: u32, fields: Vec<(String, u32, Option<usize>)> },
-    Array { name: String, element: Option<usize>, count: u32 },
+    Array { name: String, element: Option<usize>, count: Option<u32> },
     Alias { target: Option<usize> },
     Opaque { name: String, size: u32 },
 }
@@ -2519,7 +2582,7 @@ fn resolve_raw_type(
         Some(RawDebugType::UnsignedInt { name, size }) => DebugType::UnsignedInt { name: name.clone(), size: *size },
         Some(RawDebugType::SignedInt { name, size }) => DebugType::SignedInt { name: name.clone(), size: *size },
         Some(RawDebugType::Bool) => DebugType::Bool,
-        Some(RawDebugType::Pointer { name }) => DebugType::Pointer { name: name.clone() },
+        Some(RawDebugType::Pointer { name, size }) => DebugType::Pointer { name: name.clone(), size: *size },
         Some(RawDebugType::Alias { target: Some(t) }) => resolve_raw_type(types, *t, depth + 1),
         Some(RawDebugType::Struct { name, size, fields }) => {
             let resolved_fields = fields
@@ -2560,23 +2623,49 @@ fn read_expr_bytes<R: gimli::Reader>(val: &gimli::AttributeValue<R>) -> Option<V
     }
 }
 
-fn read_type_ref<R: gimli::Reader>(val: &gimli::AttributeValue<R>) -> Option<usize> {
+/// A type's offset in `.debug_info`. With link-time optimization it can be in
+/// another unit.
+fn read_type_ref<R: gimli::Reader>(unit: &gimli::Unit<R>, val: &gimli::AttributeValue<R>) -> Option<usize> {
     match val {
-        gimli::AttributeValue::UnitRef(off) => Some(off.0.into_u64() as usize),
+        gimli::AttributeValue::UnitRef(off) => offset_in_debug_info(unit, *off),
+        gimli::AttributeValue::DebugInfoRef(off) => Some(off.0.into_u64() as usize),
         _ => None,
     }
+}
+
+fn offset_in_debug_info<R: gimli::Reader>(unit: &gimli::Unit<R>, offset: gimli::UnitOffset<R::Offset>) -> Option<usize> {
+    Some(offset.to_debug_info_offset(&unit.header)?.0.into_u64() as usize)
+}
+
+/// The type an entry names. One that can't be read is an unknown one: `None`
+/// is no type at all, as a function has that returns nothing.
+fn read_type<R: gimli::Reader>(
+    unit: &gimli::Unit<R>,
+    entry: &gimli::DebuggingInformationEntry<R>,
+    types: &HashMap<usize, RawDebugType>,
+) -> Option<DebugType> {
+    let value = match entry.attr_value(gimli::DW_AT_type) {
+        Ok(None) => return None,
+        Ok(value) => value,
+        Err(_) => None,
+    };
+    let key = value.and_then(|value| read_type_ref(unit, &value));
+    Some(match key {
+        Some(key) => resolve_raw_type(types, key, 0),
+        None => DebugType::Opaque { name: "?".to_string(), size: 0 },
+    })
 }
 
 fn collect_unit_types<R: gimli::Reader>(
     dwarf: &gimli::Dwarf<R>,
     unit: &gimli::Unit<R>,
-) -> HashMap<usize, RawDebugType> {
-    let mut map: HashMap<usize, RawDebugType> = HashMap::new();
+    map: &mut HashMap<usize, RawDebugType>,
+) {
     let Ok(mut tree) = unit.entries_tree(None) else {
-        return map;
+        return;
     };
     let Ok(root) = tree.root() else {
-        return map;
+        return;
     };
 
     fn visit_types<R: gimli::Reader>(
@@ -2586,7 +2675,9 @@ fn collect_unit_types<R: gimli::Reader>(
         map: &mut HashMap<usize, RawDebugType>,
     ) {
         let entry = node.entry();
-        let key = entry.offset().0.into_u64() as usize;
+        let Some(key) = offset_in_debug_info(unit, entry.offset()) else {
+            return;
+        };
         let tag = entry.tag();
         let attr_str = |at: gimli::DwAt| -> Option<String> {
             entry
@@ -2600,13 +2691,13 @@ fn collect_unit_types<R: gimli::Reader>(
             entry.attr_value(at).ok().flatten().and_then(|v| v.udata_value())
         };
         let attr_type = || -> Option<usize> {
-            entry.attr_value(gimli::DW_AT_type).ok().flatten().and_then(|v| read_type_ref(&v))
+            entry.attr_value(gimli::DW_AT_type).ok().flatten().and_then(|v| read_type_ref(unit, &v))
         };
 
         match tag {
             gimli::DW_TAG_base_type => {
                 let name = attr_str(gimli::DW_AT_name).unwrap_or_else(|| "int".to_string());
-                let size = attr_u64(gimli::DW_AT_byte_size).unwrap_or(4) as u8;
+                let size = attr_u64(gimli::DW_AT_byte_size).unwrap_or(0) as u8;
                 let enc = entry
                     .attr_value(gimli::DW_AT_encoding)
                     .ok()
@@ -2625,7 +2716,8 @@ fn collect_unit_types<R: gimli::Reader>(
             }
             gimli::DW_TAG_pointer_type | gimli::DW_TAG_reference_type => {
                 let name = attr_str(gimli::DW_AT_name).unwrap_or_else(|| "*const".to_string());
-                map.insert(key, RawDebugType::Pointer { name });
+                let size = attr_u64(gimli::DW_AT_byte_size).unwrap_or(u64::from(unit.header.encoding().address_size));
+                map.insert(key, RawDebugType::Pointer { name, size: size as u32 });
             }
             gimli::DW_TAG_typedef | gimli::DW_TAG_const_type | gimli::DW_TAG_volatile_type | gimli::DW_TAG_restrict_type => {
                 map.insert(key, RawDebugType::Alias { target: attr_type() });
@@ -2655,7 +2747,7 @@ fn collect_unit_types<R: gimli::Reader>(
                             .attr_value(gimli::DW_AT_type)
                             .ok()
                             .flatten()
-                            .and_then(|v| read_type_ref(&v));
+                            .and_then(|v| read_type_ref(unit, &v));
                         fields.push((fname, foff, fty));
                     } else {
                         visit_types(dwarf, unit, child, map);
@@ -2667,15 +2759,15 @@ fn collect_unit_types<R: gimli::Reader>(
             gimli::DW_TAG_array_type => {
                 let name = attr_str(gimli::DW_AT_name).unwrap_or_else(|| "array".to_string());
                 let element = attr_type();
-                let mut count = 0u32;
+                let mut count = None;
                 let mut children = node.children();
                 while let Ok(Some(child)) = children.next() {
                     let ce = child.entry();
                     if ce.tag() == gimli::DW_TAG_subrange_type {
                         if let Some(c) = ce.attr_value(gimli::DW_AT_count).ok().flatten().and_then(|v| v.udata_value()) {
-                            count = c as u32;
+                            count = u32::try_from(c).ok();
                         } else if let Some(ub) = ce.attr_value(gimli::DW_AT_upper_bound).ok().flatten().and_then(|v| v.udata_value()) {
-                            count = (ub + 1) as u32;
+                            count = ub.checked_add(1).and_then(|count| u32::try_from(count).ok());
                         }
                     } else {
                         visit_types(dwarf, unit, child, map);
@@ -2693,8 +2785,7 @@ fn collect_unit_types<R: gimli::Reader>(
         }
     }
 
-    visit_types(dwarf, unit, root, &mut map);
-    map
+    visit_types(dwarf, unit, root, map);
 }
 
 fn extract_debug_functions<R: gimli::Reader>(
@@ -2706,8 +2797,11 @@ fn extract_debug_functions<R: gimli::Reader>(
     is_64bit: bool,
 ) -> Vec<DebugFunction> {
     let mut out = Vec::new();
+    let mut types = HashMap::new();
     for unit in units {
-        let types = collect_unit_types(dwarf, &unit.raw_unit);
+        collect_unit_types(dwarf, &unit.raw_unit, &mut types);
+    }
+    for unit in units {
         let Ok(mut tree) = unit.raw_unit.entries_tree(None) else {
             continue;
         };
@@ -2750,29 +2844,22 @@ fn extract_debug_functions<R: gimli::Reader>(
                         .flatten()
                         .and_then(|v| v.udata_value())
                         .unwrap_or(0) as u32;
-                    let ty = entry
-                        .attr_value(gimli::DW_AT_type)
-                        .ok()
-                        .flatten()
-                        .and_then(|v| read_type_ref(&v))
-                        .map(|tk| resolve_raw_type(types, tk, 0))
-                        .unwrap_or_else(|| DebugType::Opaque { name: "?".to_string(), size: 4 });
+                    let ty = read_type(&unit.raw_unit, entry, types)
+                        .unwrap_or_else(|| DebugType::Opaque { name: "?".to_string(), size: 0 });
                     let location_expr = entry
                         .attr_value(gimli::DW_AT_location)
                         .ok()
                         .flatten()
                         .and_then(|v| read_expr_bytes(&v))
                         .unwrap_or_default();
-                    if !location_expr.is_empty() {
-                        vars.push(DebugVariable {
-                            name,
-                            is_parameter: tag == gimli::DW_TAG_formal_parameter,
-                            decl_line,
-                            ty,
-                            location_expr,
-                            scope_ranges: scope_ranges.to_vec(),
-                        });
-                    }
+                    vars.push(DebugVariable {
+                        name,
+                        is_parameter: tag == gimli::DW_TAG_formal_parameter,
+                        decl_line,
+                        ty,
+                        location_expr,
+                        scope_ranges: scope_ranges.to_vec(),
+                    });
                 }
                 gimli::DW_TAG_lexical_block => {
                     let mut parser = AttributeParser::new(0, is_64bit);
@@ -2782,7 +2869,7 @@ fn extract_debug_functions<R: gimli::Reader>(
                         }
                     }
                     let mut block_ranges = Vec::new();
-                    let _ = parser.for_each_range(sections, relocations, section_map, unit, |source| {
+                    let _ = parser.for_each_range(sections, relocations, Some(section_map), unit, |source| {
                         if !source.offset_range.is_empty() {
                             block_ranges.push((
                                 source.section_index.raw() as u32,
@@ -2832,7 +2919,7 @@ fn extract_debug_functions<R: gimli::Reader>(
                     }
                 }
                 let mut ranges = Vec::new();
-                let _ = parser.for_each_range(sections, relocations, section_map, unit, |source| {
+                let _ = parser.for_each_range(sections, relocations, Some(section_map), unit, |source| {
                     if !source.offset_range.is_empty() {
                         ranges.push((
                             source.section_index.raw() as u32,
@@ -2851,18 +2938,18 @@ fn extract_debug_functions<R: gimli::Reader>(
                         .unwrap_or_default();
                     let decl_file = parser.decl_file.and_then(|idx| unit.paths.get(idx)).map(|p| p.to_string());
                     let decl_line = parser.decl_line.unwrap_or(0);
-                    let return_type = entry
-                        .attr_value(gimli::DW_AT_type)
-                        .ok()
-                        .flatten()
-                        .and_then(|v| read_type_ref(&v))
-                        .map(|tk| resolve_raw_type(types, tk, 0));
+                    let return_type = read_type(&unit.raw_unit, entry, types);
                     let frame_base_expr = entry
                         .attr_value(gimli::DW_AT_frame_base)
                         .ok()
                         .flatten()
                         .and_then(|v| read_expr_bytes(&v))
                         .unwrap_or_default();
+                    let has_other_signature = entry
+                        .attr_value(gimli::DW_AT_calling_convention)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|v| matches!(v, gimli::AttributeValue::CallingConvention(gimli::DW_CC_nocall)));
                     let mut variables = Vec::new();
                     let mut children = node.children();
                     while let Ok(Some(child)) = children.next() {
@@ -2877,6 +2964,7 @@ fn extract_debug_functions<R: gimli::Reader>(
                             frame_base_expr,
                             ranges,
                             variables,
+                            has_other_signature,
                         });
                     }
                     return;

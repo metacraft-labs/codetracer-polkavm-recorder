@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use polkavm::ProgramBlob;
 use polkavm_common::program::ProgramCounter;
+use polkavm_linker::DebugLine;
 
 /// The filesystem path of a source path as a blob's debug info spells it.
 ///
@@ -106,6 +107,24 @@ impl SourceMapper {
         Self { locations }
     }
 
+    /// Build a `SourceMapper` from the lines an ELF's debug info has for the
+    /// program that was linked from it.
+    pub fn from_lines(lines: &[DebugLine]) -> Self {
+        let locations = lines
+            .iter()
+            .filter(|entry| entry.line > 0 && !entry.path.is_empty())
+            .map(|entry| {
+                let location = SourceLocation {
+                    path: PathBuf::from(&entry.path),
+                    line: entry.line,
+                    column: entry.column,
+                };
+                (entry.pc, location)
+            })
+            .collect();
+        Self { locations }
+    }
+
     /// Create an empty source mapper (no debug info available).
     pub fn empty() -> Self {
         Self {
@@ -170,6 +189,22 @@ mod tests {
         let mapper = SourceMapper::empty();
         assert_eq!(mapper.location_count(), 0);
         assert!(mapper.resolve(ProgramCounter(0)).is_none());
+    }
+
+    /// The lines of an ELF have the paths it was built from, and no other
+    /// user's home folder takes the place of the builder's.
+    #[test]
+    fn the_paths_of_an_elf_are_kept() {
+        let line = DebugLine {
+            pc: 7,
+            path: "/home/builder/guest/lib.rs".to_string(),
+            line: 3,
+            column: None,
+            is_inlined: false,
+        };
+        let mapper = SourceMapper::from_lines(&[line]);
+        let (path, ..) = mapper.resolve_with_column(ProgramCounter(7)).unwrap();
+        assert_eq!(path, Path::new("/home/builder/guest/lib.rs"));
     }
 
     #[test]

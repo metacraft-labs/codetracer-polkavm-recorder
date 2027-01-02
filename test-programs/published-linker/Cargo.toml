@@ -1,0 +1,15 @@
+# The polkavm-linker that is on crates.io, as a program of its own, for
+# tests/test_published_linker.rs. It can't be a dependency of the recorder,
+# under no name: the recorder's [patch.crates-io] would replace it too. Every
+# other entry of its Cargo.lock is one of the recorder's.
+[package]
+name = "published-linker"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+polkavm-linker = "=0.38.0"
+
+# Not part of the recorder's package.
+[workspace]

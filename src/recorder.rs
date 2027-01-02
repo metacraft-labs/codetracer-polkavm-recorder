@@ -39,7 +39,9 @@ pub fn record(blob_path: &Path, out_dir: &Path) -> Result<()> {
 }
 
 /// The PolkaVM blob of a guest ELF, linked with its debug info kept: the line
-/// table that maps every instruction to its file, line and column.
+/// table that maps an instruction to its file, line and column. A function
+/// whose address in the debug info has no relocation has no lines in it, as
+/// with the published linker; [`link_elf_with_debug`] has them.
 pub fn link_elf(elf: &[u8]) -> Result<Vec<u8>> {
     let mut config = polkavm_linker::Config::default();
     config.set_strip(false);

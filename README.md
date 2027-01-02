@@ -37,6 +37,26 @@ Replay an on-chain contract execution:
 codetracer-polkavm-recorder replay --address <addr> --selector <name> --out-dir <dir>
 ```
 
+`record` takes a PolkaVM blob, or the ELF of a guest program, which it links
+with polkavm-linker 0.38.0 and its debug info.
+
+* **Arguments and returned values** of an ELF's functions are shown only where
+  it is certain what they are. An argument is, when the function's first
+  instructions store it in the place the debug info names. Otherwise it is
+  `not available`, with the reason. So build the guest with `opt-level = 0`
+  and `debug = 2`: in an optimized one most of them are not available. A large
+  value, passed by its address, isn't available in either as an argument. A
+  returned value has to be an integer, a `bool` or an address, of up to 8
+  bytes, or a struct around one that fits into a register: a tuple, a slice, an
+  `Option`, a `char` or an `f32`, for example, is not available. That an optimized function no
+  longer returns a value nobody uses is known from the compiler's mark only.
+* **Variables** of an ELF's functions show what their place holds. Before the
+  program stores a variable for the first time, that is an older value.
+* **Source files** have the paths the ELF was built with.
+* **Old 64-bit blobs**, linked by polkavm-linker before 0.38 for its newest
+  instruction set, are refused: their code has another layout. Link the
+  program again.
+
 The recorder always writes traces in the canonical CodeTracer CTFS
 multi-stream format (see
 `Recorder-CLI-Conventions.md`

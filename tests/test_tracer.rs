@@ -727,7 +727,7 @@ fn create_ecalli_program_blob(ecalli_index: u32) -> Vec<u8> {
     builder.set_code(
         &[
             asm::load_imm(A0, 10),
-            asm::ecalli(ecalli_index),
+            asm::ecalli(ecalli_index as i32),
             asm::load_imm(A0, 20),
             asm::ret(),
         ],

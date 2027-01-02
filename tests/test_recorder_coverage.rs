@@ -1432,16 +1432,20 @@ impl BranchKind {
             LessSigned => asm::branch_less_signed(A0, A1, target),
             GreaterOrEqualUnsigned => asm::branch_greater_or_equal_unsigned(A0, A1, target),
             GreaterOrEqualSigned => asm::branch_greater_or_equal_signed(A0, A1, target),
-            EqImm => asm::branch_eq_imm(A0, b, target),
-            NotEqImm => asm::branch_not_eq_imm(A0, b, target),
-            LessUnsignedImm => asm::branch_less_unsigned_imm(A0, b, target),
-            LessSignedImm => asm::branch_less_signed_imm(A0, b, target),
-            GreaterOrEqualUnsignedImm => asm::branch_greater_or_equal_unsigned_imm(A0, b, target),
-            GreaterOrEqualSignedImm => asm::branch_greater_or_equal_signed_imm(A0, b, target),
-            LessOrEqualUnsignedImm => asm::branch_less_or_equal_unsigned_imm(A0, b, target),
-            LessOrEqualSignedImm => asm::branch_less_or_equal_signed_imm(A0, b, target),
-            GreaterUnsignedImm => asm::branch_greater_unsigned_imm(A0, b, target),
-            GreaterSignedImm => asm::branch_greater_signed_imm(A0, b, target),
+            EqImm => asm::branch_eq_imm(A0, b as i32, target),
+            NotEqImm => asm::branch_not_eq_imm(A0, b as i32, target),
+            LessUnsignedImm => asm::branch_less_unsigned_imm(A0, b as i32, target),
+            LessSignedImm => asm::branch_less_signed_imm(A0, b as i32, target),
+            GreaterOrEqualUnsignedImm => {
+                asm::branch_greater_or_equal_unsigned_imm(A0, b as i32, target)
+            }
+            GreaterOrEqualSignedImm => {
+                asm::branch_greater_or_equal_signed_imm(A0, b as i32, target)
+            }
+            LessOrEqualUnsignedImm => asm::branch_less_or_equal_unsigned_imm(A0, b as i32, target),
+            LessOrEqualSignedImm => asm::branch_less_or_equal_signed_imm(A0, b as i32, target),
+            GreaterUnsignedImm => asm::branch_greater_unsigned_imm(A0, b as i32, target),
+            GreaterSignedImm => asm::branch_greater_signed_imm(A0, b as i32, target),
         }
     }
 
@@ -1488,12 +1492,12 @@ fn branch_arms_program(cases: &[(BranchKind, u32, u32, bool)]) -> Vec<Instructio
         let k = k as u32;
         let next = 3 * k + 3;
         code.extend([
-            asm::load_imm(A0, a),
-            asm::load_imm(A1, b),
+            asm::load_imm(A0, a as i32),
+            asm::load_imm(A1, b as i32),
             kind.instruction(b, 3 * k + 2),
-            asm::load_imm(S0, 1000 + k),
+            asm::load_imm(S0, (1000 + k) as i32),
             asm::jump(next),
-            asm::load_imm(S0, 2000 + k),
+            asm::load_imm(S0, (2000 + k) as i32),
             asm::jump(next),
         ]);
     }
@@ -1907,7 +1911,7 @@ fn misaligned_access_program() -> Vec<Instruction> {
     // before letting the instruction run.
     vec![
         asm::load_imm(A0, 0x42),
-        asm::store_indirect_u32(A0, SP, (-7i32) as u32),
+        asm::store_indirect_u32(A0, SP, -7),
         asm::ret(),
     ]
 }
@@ -1982,7 +1986,7 @@ fn stack_frame_program() -> Vec<Instruction> {
         asm::load_imm(A0, 0x1234),
         // Prologue: allocate 16-byte frame.
         // add_imm_32 SP, SP, -16 in two's complement.
-        asm::add_imm_32(SP, SP, (-16i32) as u32),
+        asm::add_imm_32(SP, SP, -16),
         // Body: spill A0 to [SP+0], do work, reload into A1.
         // (The Latest32 ISA exposes the signed-32 indirect load
         // `load_indirect_i32`, not the unsigned variant — the value
@@ -2010,10 +2014,10 @@ fn stack_frame_program() -> Vec<Instruction> {
 fn framed_call_program() -> (Vec<Instruction>, Vec<u32>) {
     let code = vec![
         asm::load_imm(S0, 0x5A5A),
-        asm::add_imm_32(SP, SP, (-16i32) as u32),
+        asm::add_imm_32(SP, SP, -16),
         asm::store_indirect_u32(RA, SP, 12),
         asm::store_indirect_u32(S0, SP, 8),
-        asm::load_imm_and_jump(RA, jump_table_address(0), 1),
+        asm::load_imm_and_jump(RA, jump_table_address(0) as i32, 1),
         asm::load_imm(S0, 0xBAD),
         asm::load_imm(A0, 42),
         asm::ret(),
@@ -2339,7 +2343,7 @@ fn test_pallet_revive_storage_via_ct_print_full() {
 fn bitwise_program() -> Vec<Instruction> {
     vec![
         // -- 0 -- Setup
-        asm::load_imm(A0, 0xCAFE_F00D),
+        asm::load_imm(A0, 0xCAFE_F00D_u32 as i32),
         // -- 1 --
         asm::load_imm(A1, 0x0F0F_0F0F),
         // -- 2 -- and
@@ -2353,7 +2357,7 @@ fn bitwise_program() -> Vec<Instruction> {
         // -- 6 -- or_imm
         asm::or_imm(T2, A0, 0x0000_00FF),
         // -- 7 -- xor_imm
-        asm::xor_imm(A2, A0, 0xFFFF_FFFF),
+        asm::xor_imm(A2, A0, 0xFFFF_FFFF_u32 as i32),
         // -- 8 -- shl by 0 (no-shift edge)
         asm::shift_logical_left_imm_32(A3, A0, 0),
         // -- 9 -- shl by 4
@@ -2647,7 +2651,7 @@ fn mul_div_program() -> Vec<Instruction> {
         asm::rem_unsigned_32(T2, S0, S1), // 100 % 7 = 2
         // Case 2: NEG / POS  → use signed div
         // -- 9 --
-        asm::load_imm(S0, (-100i32) as u32),
+        asm::load_imm(S0, -100),
         // -- 10 --
         asm::div_signed_32(A4, S0, S1), // -100 / 7 = -14
         // -- 11 --
@@ -2656,16 +2660,16 @@ fn mul_div_program() -> Vec<Instruction> {
         // -- 12 --
         asm::load_imm(S0, 100),
         // -- 13 --
-        asm::load_imm(S1, (-7i32) as u32),
+        asm::load_imm(S1, -7),
         // -- 14 --
         asm::div_signed_32(T0, S0, S1), // 100 / -7 = -14
         // -- 15 --
         asm::rem_signed_32(T1, S0, S1), // 100 % -7 = 2
         // Case 4: INT_MIN / -1
         // -- 16 --
-        asm::load_imm(S0, i32::MIN as u32),
+        asm::load_imm(S0, i32::MIN),
         // -- 17 --
-        asm::load_imm(S1, (-1i32) as u32),
+        asm::load_imm(S1, -1),
         // -- 18 --
         asm::div_signed_32(T2, S0, S1), // INT_MIN / -1 = INT_MIN (no overflow trap)
         // -- 19 --
@@ -2880,7 +2884,7 @@ fn test_mul_div_via_ct_print_full() {
 fn memory_load_store_program() -> Vec<Instruction> {
     vec![
         // -- 0 -- Allocate a 16-byte frame: SP -= 16
-        asm::add_imm_32(SP, SP, (-16i32) as u32),
+        asm::add_imm_32(SP, SP, -16),
         // ---- Stores ----
         // -- 1 -- store_indirect_u8(value=0xAB, base=SP, offset=0)
         asm::load_imm(A0, 0xAB),
@@ -2893,7 +2897,7 @@ fn memory_load_store_program() -> Vec<Instruction> {
         // -- 4 --
         asm::store_indirect_u16(A0, SP, 2),
         // -- 5 -- store_indirect_u32(value=0xDEAD_BEEF, base=SP, offset=4)
-        asm::load_imm(A0, 0xDEAD_BEEF),
+        asm::load_imm(A0, 0xDEAD_BEEF_u32 as i32),
         // -- 6 --
         asm::store_indirect_u32(A0, SP, 4),
         // -- 7 -- second u8 store with high bit set, for sign-loads
@@ -3744,7 +3748,7 @@ fn test_ext_test_via_ct_print_full() {
 fn set_less_than_program() -> Vec<Instruction> {
     vec![
         // A0 = 0xFFFF_FFFF, A1 = 1
-        asm::load_imm(A0, 0xFFFF_FFFF),
+        asm::load_imm(A0, 0xFFFF_FFFF_u32 as i32),
         asm::load_imm(A1, 1),
         // S0 = (A0 < A1) signed       -> 1
         asm::set_less_than_signed(S0, A0, A1),
@@ -3760,10 +3764,10 @@ fn set_less_than_program() -> Vec<Instruction> {
         asm::set_less_than_unsigned_imm(A2, A0, 1),
         // A3 = (A1 < 0xFFFF_FFFF) signed_imm
         //                              -> 0   (1 > -1; imm is sign-extended)
-        asm::set_less_than_signed_imm(A3, A1, 0xFFFF_FFFF),
+        asm::set_less_than_signed_imm(A3, A1, 0xFFFF_FFFF_u32 as i32),
         // A4 = (A1 < 0xFFFF_FFFF) unsigned_imm
         //                              -> 1   (1 < 4G)
-        asm::set_less_than_unsigned_imm(A4, A1, 0xFFFF_FFFF),
+        asm::set_less_than_unsigned_imm(A4, A1, 0xFFFF_FFFF_u32 as i32),
         asm::ret(),
     ]
 }
@@ -3895,7 +3899,7 @@ fn indirect_call_dispatch_program() -> Vec<Instruction> {
         // -- 0 -- A0 sentinel: state set up before the dispatch.
         asm::load_imm(A0, 0x4242),
         // -- 1 -- An arbitrary target in RA (not a return address).
-        asm::load_imm(RA, 0xFFFF_F000),
+        asm::load_imm(RA, 0xFFFF_F000_u32 as i32),
         // -- 2 -- Computed dispatch via RA: a call. PolkaVM then traps,
         //          since no code lives at that address.
         asm::jump_indirect(RA, 0),
@@ -4000,16 +4004,16 @@ fn indirect_call_and_dispatch_program() -> (Vec<Instruction>, Vec<u32>) {
     let code = vec![
         // BB0
         asm::load_imm(A0, 0x4242),
-        asm::load_imm_and_jump(RA, jump_table_address(0), 1),
+        asm::load_imm_and_jump(RA, jump_table_address(0) as i32, 1),
         // BB1: the directly called subroutine
         asm::load_imm(A1, 7),
         asm::ret(),
         // BB2: jt[0], where the call returns
-        asm::load_imm(RA, jump_table_address(1)),
+        asm::load_imm(RA, jump_table_address(1) as i32),
         asm::jump_indirect(RA, 0),
         // BB3: jt[1], the dispatch target
         asm::load_imm(A2, 9),
-        asm::load_imm(RA, RETURN_TO_HOST),
+        asm::load_imm(RA, RETURN_TO_HOST as i32),
         asm::ret(),
     ];
     (code, vec![2, 3])
@@ -4111,17 +4115,17 @@ fn test_indirect_call_dispatch_via_ct_print_full() {
 fn load_imm_and_jump_indirect_program() -> (Vec<Instruction>, Vec<u32>) {
     let code = vec![
         // BB0
-        asm::load_imm(T0, jump_table_address(0)),
-        asm::load_imm_and_jump_indirect(RA, T0, jump_table_address(1), 0),
+        asm::load_imm(T0, jump_table_address(0) as i32),
+        asm::load_imm_and_jump_indirect(RA, T0, jump_table_address(1) as i32, 0),
         // BB1: jt[0], the subroutine
         asm::add_imm_32(A1, A1, 1),
         asm::ret(),
         // BB2: jt[1]
-        asm::load_imm(RA, jump_table_address(0)),
-        asm::load_imm_and_jump_indirect(RA, RA, jump_table_address(2), 0),
+        asm::load_imm(RA, jump_table_address(0) as i32),
+        asm::load_imm_and_jump_indirect(RA, RA, jump_table_address(2) as i32, 0),
         // BB3: jt[2]
         asm::load_imm(A2, 0x88),
-        asm::load_imm(RA, RETURN_TO_HOST),
+        asm::load_imm(RA, RETURN_TO_HOST as i32),
         asm::ret(),
     ];
     (code, vec![1, 2, 3])
@@ -4664,7 +4668,7 @@ fn move_reg_and_load_imm_program() -> Vec<Instruction> {
         // -- 3 -- A3 := A1
         asm::move_reg(A3, A1),
         // -- 4 --
-        asm::load_imm(S0, 0xDEAD_BEEF),
+        asm::load_imm(S0, 0xDEAD_BEEF_u32 as i32),
         // -- 5 -- S1 := S0
         asm::move_reg(S1, S0),
         // -- 6 --
@@ -4674,7 +4678,7 @@ fn move_reg_and_load_imm_program() -> Vec<Instruction> {
         // -- 8 -- T2 := A0  (cross-class move)
         asm::move_reg(T2, A0),
         // -- 9 --
-        asm::load_imm(A4, 0xFFFF_FFFF),
+        asm::load_imm(A4, 0xFFFF_FFFF_u32 as i32),
         // -- 10 -- A5 := A4
         asm::move_reg(A5, A4),
         asm::ret(),
@@ -5028,7 +5032,7 @@ fn division_by_zero_results_program() -> Vec<Instruction> {
         asm::rem_unsigned_32(A4, A1, A2),
         asm::div_signed_64(A5, A1, A2),
         asm::rem_signed_64(S0, A1, A2),
-        asm::load_imm(A1, (-10i32) as u32),
+        asm::load_imm(A1, -10),
         asm::rem_signed_32(S1, A1, A2),
         // A 32-bit division reads only the divisor's low 32 bits: 1 << 32
         // divides by zero there.
@@ -5114,16 +5118,16 @@ fn assert_division_by_zero_results() {
 // of their width and some not. Only the misaligned ones raise the error.
 fn misaligned_forms_program(r: u32) -> Vec<Instruction> {
     vec![
-        asm::load_imm(A0, r),
-        asm::store_imm_u32(r + 1, 0xAABB_CCDD),
-        asm::store_imm_u8(r + 3, 0x11),
+        asm::load_imm(A0, r as i32),
+        asm::store_imm_u32((r + 1) as i32, 0xAABB_CCDD_u32 as i32),
+        asm::store_imm_u8((r + 3) as i32, 0x11),
         asm::store_imm_indirect_u16(A0, 5, 0xBEEF),
         asm::store_imm_indirect_u64(A0, 8, 0x77),
         asm::load_imm(A1, 0x0102_0304),
-        asm::store_u64(A1, r + 12),
+        asm::store_u64(A1, (r + 12) as i32),
         asm::store_indirect_u32(A1, A0, 2),
-        asm::load_u16(A2, r + 1),
-        asm::load_u32(A3, r + 16),
+        asm::load_u16(A2, (r + 1) as i32),
+        asm::load_u32(A3, (r + 16) as i32),
         asm::ret(),
     ]
 }
@@ -5191,8 +5195,8 @@ fn assert_misaligned_forms() {
 fn misaligned_access_emits_program() -> Vec<Instruction> {
     vec![
         asm::load_imm(A0, 0x1122_3344),
-        asm::store_indirect_u32(A0, SP, (-8i32) as u32),
-        asm::load_indirect_u32(A1, SP, (-7i32) as u32),
+        asm::store_indirect_u32(A0, SP, -8),
+        asm::load_indirect_u32(A1, SP, -7),
         asm::ret(),
     ]
 }
@@ -5248,17 +5252,17 @@ fn test_misaligned_access_emits_io_error() {
 fn misaligned_every_form_program(r: u32) -> Vec<(Instruction, &'static str, u32)> {
     let a = r + 1;
     vec![
-        (asm::load_u16(A1, a), "load_u16", 2),
-        (asm::load_i16(A1, a), "load_i16", 2),
-        (asm::load_u32(A1, a), "load_u32", 4),
-        (asm::load_i32(A1, a), "load_i32", 4),
-        (asm::load_u64(A1, a), "load_u64", 8),
-        (asm::store_u16(A1, a), "store_u16", 2),
-        (asm::store_u32(A1, a), "store_u32", 4),
-        (asm::store_u64(A1, a), "store_u64", 8),
-        (asm::store_imm_u16(a, 1), "store_imm_u16", 2),
-        (asm::store_imm_u32(a, 1), "store_imm_u32", 4),
-        (asm::store_imm_u64(a, 1), "store_imm_u64", 8),
+        (asm::load_u16(A1, a as i32), "load_u16", 2),
+        (asm::load_i16(A1, a as i32), "load_i16", 2),
+        (asm::load_u32(A1, a as i32), "load_u32", 4),
+        (asm::load_i32(A1, a as i32), "load_i32", 4),
+        (asm::load_u64(A1, a as i32), "load_u64", 8),
+        (asm::store_u16(A1, a as i32), "store_u16", 2),
+        (asm::store_u32(A1, a as i32), "store_u32", 4),
+        (asm::store_u64(A1, a as i32), "store_u64", 8),
+        (asm::store_imm_u16(a as i32, 1), "store_imm_u16", 2),
+        (asm::store_imm_u32(a as i32, 1), "store_imm_u32", 4),
+        (asm::store_imm_u64(a as i32, 1), "store_imm_u64", 8),
         (asm::load_indirect_u16(A1, A0, 1), "load_indirect_u16", 2),
         (asm::load_indirect_i16(A1, A0, 1), "load_indirect_i16", 2),
         (asm::load_indirect_u32(A1, A0, 1), "load_indirect_u32", 4),
@@ -5289,7 +5293,7 @@ fn assert_misaligned_every_form() {
     let r = rw_data_address();
     let forms = misaligned_every_form_program(r);
     // A0 holds the base of the indirect forms; the forms follow it.
-    let mut code = vec![asm::load_imm(A0, r)];
+    let mut code = vec![asm::load_imm(A0, r as i32)];
     code.extend(forms.iter().map(|(instruction, ..)| *instruction));
     code.push(asm::ret());
     let (doc, source_path, writer) = record_blob_and_dump_full(
@@ -5407,12 +5411,12 @@ fn sbrk_out_of_bounds_emits_program() -> Vec<Instruction> {
         asm::sbrk(A0, A1),
         // -- 2..4 -- the heap's last byte is writable and reads back
         asm::load_imm(A2, 0xAB),
-        asm::store_indirect_u8(A2, A0, (-1i32) as u32),
-        asm::load_indirect_u8(A3, A0, (-1i32) as u32),
+        asm::store_indirect_u8(A2, A0, -1),
+        asm::load_indirect_u8(A3, A0, -1),
         // -- 5..6 -- A4 = the heap top rounded up to its page: the end
         //            of the mapped region
         asm::add_imm_32(A4, A0, 0xFFF),
-        asm::and_imm(A4, A4, 0xFFFF_F000),
+        asm::and_imm(A4, A4, 0xFFFF_F000_u32 as i32),
         // -- 7 -- out of bounds
         asm::load_indirect_u8(A5, A4, 0),
         // Dead code.
@@ -5481,7 +5485,7 @@ fn test_sbrk_out_of_bounds_emits_io_error() {
 //   BB2  (jt[0]) ret                            never reached
 fn not_enough_gas_emits_program() -> (Vec<Instruction>, Vec<u32>) {
     let code = vec![
-        asm::load_imm_and_jump(RA, jump_table_address(0), 1),
+        asm::load_imm_and_jump(RA, jump_table_address(0) as i32, 1),
         asm::add_imm_32(A0, A0, 1),
         asm::jump(1),
         asm::ret(),
@@ -5626,30 +5630,30 @@ fn bitwise_exact_program() -> Vec<(Instruction, Expect)> {
     let (a, b, imm) = (BITWISE_A, BITWISE_B, BITWISE_IMM);
     let sra = |v: u32, n: u32| ((v as i32) >> n) as u32;
     let mut p = vec![
-        (asm::load_imm(A0, a), Some(("arg0", u(a)))),
-        (asm::load_imm(A1, b), Some(("arg1", u(b)))),
+        (asm::load_imm(A0, a as i32), Some(("arg0", u(a)))),
+        (asm::load_imm(A1, b as i32), Some(("arg1", u(b)))),
         (asm::and(S0, A0, A1), Some(("S0", u(a & b)))),
         (asm::or(S0, A0, A1), Some(("S0", u(a | b)))),
         (asm::xor(S0, A0, A1), Some(("S0", u(a ^ b)))),
-        (asm::and_imm(S1, A0, imm), Some(("S1", u(a & imm)))),
-        (asm::or_imm(S1, A0, imm), Some(("S1", u(a | imm)))),
-        (asm::xor_imm(S1, A0, imm), Some(("S1", u(a ^ imm)))),
+        (asm::and_imm(S1, A0, imm as i32), Some(("S1", u(a & imm)))),
+        (asm::or_imm(S1, A0, imm as i32), Some(("S1", u(a | imm)))),
+        (asm::xor_imm(S1, A0, imm as i32), Some(("S1", u(a ^ imm)))),
     ];
     // 4 first, so that every shift amount, 0 included, changes A2.
     for n in [4u32, 0, 16, 31] {
         p.push((
-            asm::shift_logical_left_imm_32(T0, A0, n),
+            asm::shift_logical_left_imm_32(T0, A0, n as i32),
             Some(("T0", u(a << n))),
         ));
         p.push((
-            asm::shift_logical_right_imm_32(T1, A0, n),
+            asm::shift_logical_right_imm_32(T1, A0, n as i32),
             Some(("T1", u(a >> n))),
         ));
         p.push((
-            asm::shift_arithmetic_right_imm_32(T2, A0, n),
+            asm::shift_arithmetic_right_imm_32(T2, A0, n as i32),
             Some(("T2", u(sra(a, n)))),
         ));
-        p.push((asm::load_imm(A2, n), Some(("arg2", u(n)))));
+        p.push((asm::load_imm(A2, n as i32), Some(("arg2", u(n)))));
         p.push((
             asm::shift_logical_left_32(A3, A0, A2),
             Some(("arg3", u(a << n))),
@@ -5666,15 +5670,15 @@ fn bitwise_exact_program() -> Vec<(Instruction, Expect)> {
     // The `_alt` forms shift the immediate by the register: d = imm op s.
     p.push((asm::load_imm(A2, 4), Some(("arg2", 4))));
     p.push((
-        asm::shift_logical_left_imm_alt_32(T0, A2, a),
+        asm::shift_logical_left_imm_alt_32(T0, A2, a as i32),
         Some(("T0", u(a << 4))),
     ));
     p.push((
-        asm::shift_logical_right_imm_alt_32(T1, A2, a),
+        asm::shift_logical_right_imm_alt_32(T1, A2, a as i32),
         Some(("T1", u(a >> 4))),
     ));
     p.push((
-        asm::shift_arithmetic_right_imm_alt_32(T2, A2, a),
+        asm::shift_arithmetic_right_imm_alt_32(T2, A2, a as i32),
         Some(("T2", u(sra(a, 4)))),
     ));
     // The shift amount is masked to 5 bits: 36 shifts by 4.
@@ -5716,10 +5720,7 @@ fn arith_64_exact_program() -> Vec<(Instruction, Expect)> {
         (asm::mul_imm_64(T0, A0, 3), Some(("T0", q(a * 3)))),
         (asm::add_imm_64(T1, A0, 2), Some(("T1", q(a + 2)))),
         // A 64-bit immediate operand is the 32-bit immediate sign-extended.
-        (
-            asm::add_imm_64(T2, A0, (-3i32) as u32),
-            Some(("T2", q(a - 3))),
-        ),
+        (asm::add_imm_64(T2, A0, -3), Some(("T2", q(a - 3)))),
         (
             asm::negate_and_add_imm_64(T2, A0, 5),
             Some(("T2", q(5u64.wrapping_sub(a)))),
@@ -5785,7 +5786,7 @@ fn mul_div_sentinels() -> Vec<(Instruction, Expect)> {
     .into_iter()
     .map(|(reg, name)| {
         (
-            asm::load_imm(reg, SENTINEL),
+            asm::load_imm(reg, SENTINEL as i32),
             Some((name, i64::from(SENTINEL))),
         )
     })
@@ -5806,7 +5807,7 @@ fn mul_div_exact_program() -> Vec<(Instruction, Expect)> {
             Some(("arg0", u(0x7FFF_FFFF))),
         ),
         (
-            asm::load_imm(A1, 0xFFFF_FFFF),
+            asm::load_imm(A1, 0xFFFF_FFFF_u32 as i32),
             Some(("arg1", u(0xFFFF_FFFF))),
         ),
         (
@@ -5825,8 +5826,8 @@ fn mul_div_exact_program() -> Vec<(Instruction, Expect)> {
     for (n, d) in MUL_DIV_PAIRS {
         let (nu, du) = (n as u32, d as u32);
         p.extend(mul_div_sentinels());
-        p.push((asm::load_imm(A0, nu), Some(("arg0", u(nu)))));
-        p.push((asm::load_imm(A1, du), Some(("arg1", u(du)))));
+        p.push((asm::load_imm(A0, nu as i32), Some(("arg0", u(nu)))));
+        p.push((asm::load_imm(A1, du as i32), Some(("arg1", u(du)))));
         p.push((asm::div_unsigned_32(A2, A0, A1), Some(("arg2", u(nu / du)))));
         p.push((asm::rem_unsigned_32(A3, A0, A1), Some(("arg3", u(nu % du)))));
         p.push((
@@ -5937,7 +5938,7 @@ fn set_less_than_exact_program() -> Vec<(Instruction, Expect)> {
     // destination is first set to 7, so a 0 result is a write.
     let neg = 0xFFFF_FFFFu32;
     let mut p = vec![
-        (asm::load_imm(A0, neg), Some(("arg0", u(neg)))),
+        (asm::load_imm(A0, neg as i32), Some(("arg0", u(neg)))),
         (asm::load_imm(A1, 1), Some(("arg1", 1))),
     ];
     let cases: [(Instruction, &'static str, i64); 8] = [
@@ -5947,8 +5948,8 @@ fn set_less_than_exact_program() -> Vec<(Instruction, Expect)> {
         (asm::set_less_than_unsigned(S0, A1, A0), "S0", 1),
         (asm::set_less_than_signed_imm(S0, A0, 1), "S0", 1),
         (asm::set_less_than_unsigned_imm(S0, A0, 1), "S0", 0),
-        (asm::set_less_than_signed_imm(S0, A1, neg), "S0", 0),
-        (asm::set_less_than_unsigned_imm(S0, A1, neg), "S0", 1),
+        (asm::set_less_than_signed_imm(S0, A1, neg as i32), "S0", 0),
+        (asm::set_less_than_unsigned_imm(S0, A1, neg as i32), "S0", 1),
     ];
     for (instruction, reg, value) in cases {
         p.push((asm::load_imm(S0, 7), Some(("S0", 7))));
@@ -5987,25 +5988,31 @@ fn memory_load_store_widths_program() -> Vec<(Instruction, Expect)> {
     vec![
         (asm::load_imm64(A0, v), Some(("arg0", q(v)))),
         // Direct (absolute address) stores and loads, one slot per width.
-        (asm::store_u8(A0, rw), None),
-        (asm::load_u8(S0, rw), Some(("S0", 0xB1))),
-        (asm::load_i8(S0, rw), Some(("S0", i64::from(0xB1u8 as i8)))),
-        (asm::store_u16(A0, rw + 8), None),
-        (asm::load_u16(S1, rw + 8), Some(("S1", 0xA2B1))),
+        (asm::store_u8(A0, rw as i32), None),
+        (asm::load_u8(S0, rw as i32), Some(("S0", 0xB1))),
         (
-            asm::load_i16(S1, rw + 8),
+            asm::load_i8(S0, rw as i32),
+            Some(("S0", i64::from(0xB1u8 as i8))),
+        ),
+        (asm::store_u16(A0, (rw + 8) as i32), None),
+        (asm::load_u16(S1, (rw + 8) as i32), Some(("S1", 0xA2B1))),
+        (
+            asm::load_i16(S1, (rw + 8) as i32),
             Some(("S1", i64::from(0xA2B1u16 as i16))),
         ),
-        (asm::store_u32(A0, rw + 16), None),
-        (asm::load_u32(T0, rw + 16), Some(("T0", 0xF433_A2B1))),
+        (asm::store_u32(A0, (rw + 16) as i32), None),
         (
-            asm::load_i32(T0, rw + 16),
+            asm::load_u32(T0, (rw + 16) as i32),
+            Some(("T0", 0xF433_A2B1)),
+        ),
+        (
+            asm::load_i32(T0, (rw + 16) as i32),
             Some(("T0", i64::from(0xF433_A2B1u32 as i32))),
         ),
-        (asm::store_u64(A0, rw + 24), None),
-        (asm::load_u64(T1, rw + 24), Some(("T1", q(v)))),
+        (asm::store_u64(A0, (rw + 24) as i32), None),
+        (asm::load_u64(T1, (rw + 24) as i32), Some(("T1", q(v)))),
         // Indirect stores and loads through a base register.
-        (asm::load_imm(A1, rw), Some(("arg1", u(rw)))),
+        (asm::load_imm(A1, rw as i32), Some(("arg1", u(rw)))),
         (asm::store_indirect_u64(A0, A1, 32), None),
         (asm::load_indirect_u64(A2, A1, 32), Some(("arg2", q(v)))),
         (
@@ -6053,10 +6060,13 @@ fn move_reg_and_load_imm_program_64() -> Vec<(Instruction, Expect)> {
         // load_imm sign-extends its 32-bit immediate on the 64-bit ISA.
         (asm::load_imm(A0, 0x7FFF_FFFF), Some(("arg0", 0x7FFF_FFFF))),
         (
-            asm::load_imm(A1, 0x8000_0000),
+            asm::load_imm(A1, 0x8000_0000_u32 as i32),
             Some(("arg1", i64::from(i32::MIN))),
         ),
-        (asm::load_imm(A2, 0xFFFF_FFFF), Some(("arg2", -1))),
+        (
+            asm::load_imm(A2, 0xFFFF_FFFF_u32 as i32),
+            Some(("arg2", -1)),
+        ),
         (asm::load_imm(A3, 0x5EED), Some(("arg3", 0x5EED))),
         (asm::load_imm(A3, 0), Some(("arg3", 0))),
         // load_imm64 takes all 64 bits.
@@ -6089,9 +6099,12 @@ fn move_reg_and_load_imm_program_64() -> Vec<(Instruction, Expect)> {
 fn move_reg_and_load_imm_program_32() -> Vec<(Instruction, Expect)> {
     vec![
         (asm::load_imm(A0, 0x7FFF_FFFF), Some(("arg0", 0x7FFF_FFFF))),
-        (asm::load_imm(A1, 0x8000_0000), Some(("arg1", 0x8000_0000))),
         (
-            asm::load_imm(A2, 0xFFFF_FFFF),
+            asm::load_imm(A1, 0x8000_0000_u32 as i32),
+            Some(("arg1", 0x8000_0000)),
+        ),
+        (
+            asm::load_imm(A2, 0xFFFF_FFFF_u32 as i32),
             Some(("arg2", u(0xFFFF_FFFF))),
         ),
         (asm::move_reg(S0, A1), Some(("S0", 0x8000_0000))),
@@ -6304,8 +6317,8 @@ fn pallet_revive_hash_family_program() -> Vec<Instruction> {
     for (index, out) in [(18u32, 0x3100u32), (19, 0x3200), (20, 0x3300), (21, 0x3400)] {
         code.push(asm::load_imm(A0, 0x3000));
         code.push(asm::load_imm(A1, 32));
-        code.push(asm::load_imm(A2, out));
-        code.push(asm::ecalli(index));
+        code.push(asm::load_imm(A2, out as i32));
+        code.push(asm::ecalli(index as i32));
     }
     code.push(asm::ret());
     code
@@ -6402,9 +6415,9 @@ fn test_pallet_revive_cross_contract_call_via_ct_print_full() {
 //   BB3  ret                                     main returns to the host
 fn out_of_gas_at_a_frame_boundary_program() -> (Vec<Instruction>, Vec<u32>) {
     let code = vec![
-        asm::load_imm_and_jump(RA, jump_table_address(0), 1),
+        asm::load_imm_and_jump(RA, jump_table_address(0) as i32, 1),
         asm::ret(),
-        asm::load_imm(RA, RETURN_TO_HOST),
+        asm::load_imm(RA, RETURN_TO_HOST as i32),
         asm::jump(3),
         asm::ret(),
     ];
@@ -6527,10 +6540,10 @@ fn unfused_call_loop_program(iterations: u32, inlined: bool) -> (Vec<Instruction
     let mut code = vec![
         // BB0
         asm::move_reg(S1, RA),
-        asm::load_imm(S0, iterations),
+        asm::load_imm(S0, iterations as i32),
         asm::jump(1),
         // BB1
-        asm::load_imm(RA, jump_table_address(0)),
+        asm::load_imm(RA, jump_table_address(0) as i32),
     ];
     if inlined {
         code.push(asm::load_imm(A1, 7));
@@ -6538,7 +6551,7 @@ fn unfused_call_loop_program(iterations: u32, inlined: bool) -> (Vec<Instruction
     code.extend([
         asm::jump(4),
         // BB2: jt[0], where each call returns
-        asm::add_imm_32(S0, S0, (-1i32) as u32),
+        asm::add_imm_32(S0, S0, -1),
         asm::branch_not_eq_imm(S0, 0, 1),
         // BB3
         asm::move_reg(RA, S1),

@@ -3,6 +3,8 @@
 //! This crate captures execution traces from the PolkaVM virtual machine and
 //! converts them into the CodeTracer trace format for debugging and analysis.
 
+mod arguments;
+mod code_layout;
 pub mod dwarf_variables;
 pub mod elf_debug;
 pub mod host_functions;

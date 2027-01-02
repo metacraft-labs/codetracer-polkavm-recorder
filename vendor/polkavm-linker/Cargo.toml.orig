@@ -22,8 +22,8 @@ dirs = { workspace = true }
 [dev-dependencies]
 diff = { workspace = true }
 env_logger = { workspace = true }
-#polkavm = { workspace = true }
-#polkavm-disassembler = { workspace = true }
+# polkavm = { workspace = true }
+# polkavm-disassembler = { workspace = true }
 proptest = { workspace = true }
 yansi = { workspace = true }
 object = { workspace = true, features = ["write"] }
